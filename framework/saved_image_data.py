@@ -19,6 +19,11 @@ Modes (``saved_image_mode``):
 
 Only what is written changes: acquisition, timing, magnet commands and the
 ratio (computed per pixel on the full planes) are the same in every mode.
+
+Full and binned image datasets are written as float32 (STORAGE_DTYPES); a
+single full-mode sweep leaves out its ratio, which is exactly data /
+reference (omits_sweep_ratio(), OMITTED_DATASETS). Readers get a ratio
+through load_ratio() / load_ratio_plane(), stored or recomputed.
 """
 
 import math
@@ -76,6 +81,95 @@ def require_images(metadata, source="this file"):
         raise ValueError(f"{source}: {NO_IMAGES_MESSAGE}")
 
 
+# ---- on-disk dtype and the omitted ratio ---------------------------------
+
+# Image datasets (data, reference, ratio and the direction averages) are
+# written as float32 in full and binned modes: ~7 significant digits, far
+# below the shot noise of a frame average, at half the bytes. Everything in
+# memory (acquisition, ratio, running averages) stays float64; only the
+# write casts. ROI mean files are tiny and stay float64.
+STORAGE_DTYPES = {FULL: np.float32, BINNED: np.float32, ROI_MEAN: None}
+
+RATIO = "ratio"
+REFERENCE = "reference"
+# Metadata key naming the datasets a file deliberately does not store, each
+# with how to recompute it from the datasets it does store.
+OMITTED_DATASETS = "omitted_datasets"
+RATIO_RECIPE = (
+    "ratio = data / reference per pixel, computed in float64; NaN where "
+    "reference == 0. Recomputed by framework.saved_image_data.load_ratio()."
+)
+
+
+def storage_dtype(mode):
+    """numpy dtype image datasets are written as in *mode* (None: as is)."""
+    return STORAGE_DTYPES[mode]
+
+
+def omits_sweep_ratio(mode, reference_enabled):
+    """Whether a single sweep's ``ratio`` is left out of the file.
+
+    Only in full mode: there each sweep's ratio is exactly data / reference
+    of the same file, per pixel. Binned and ROI mean planes are means of the
+    per-pixel ratio, which no longer equal a ratio of the saved means, and a
+    multi-scan average's ratio is the mean of per-scan ratios, not the ratio
+    of the averaged planes; those are always saved."""
+    return bool(reference_enabled) and mode == FULL
+
+
+def ratio_from(signal, reference):
+    """Per-pixel signal / reference in float64, NaN where reference is 0:
+    the rule ZeroFieldExperiment applies at acquisition."""
+    signal = np.asarray(signal, dtype=np.float64)
+    reference = np.asarray(reference, dtype=np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = signal / reference
+    ratio[reference == 0] = np.nan
+    return ratio
+
+
+def _ratio_omitted(metadata):
+    return RATIO in ((metadata or {}).get(OMITTED_DATASETS) or {})
+
+
+def load_ratio(cube):
+    """A cube's per-point ``ratio`` planes, or None if it has none.
+
+    Returns the stored dataset if present (every older file, averages,
+    binned and ROI mean files). If the file says the ratio was omitted
+    (OMITTED_DATASETS, single sweeps in full mode) it is recomputed from
+    data and reference with ratio_from(). The one loader for every reader
+    (the live/completed-scan curves, analysis/zero_field_averaging.py,
+    scripts), so they all get the same values."""
+    extras = getattr(cube, "extra_datasets", None) or {}
+    if RATIO in extras:
+        return np.asarray(extras[RATIO])
+    if (
+        _ratio_omitted(cube.metadata)
+        and REFERENCE in extras
+        and cube.data is not None
+    ):
+        return ratio_from(cube.data, extras[REFERENCE])
+    return None
+
+
+def load_ratio_plane(path, index):
+    """Plane *index* of an HDF5 file's ratio (stored or recomputed, see
+    load_ratio()), or None if the file has none. Reads one plane only."""
+    import json
+
+    import h5py
+
+    with h5py.File(path, "r") as handle:
+        if RATIO in handle:
+            return np.asarray(handle[RATIO][index, ...])
+        raw = handle["metadata_json"][()]
+        metadata = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        if _ratio_omitted(metadata) and REFERENCE in handle and "data" in handle:
+            return ratio_from(handle["data"][index, ...], handle[REFERENCE][index, ...])
+    return None
+
+
 # ---- reducing one plane ---------------------------------------------------
 
 def binned_shape(shape, factor):
@@ -118,6 +212,40 @@ def reduce_plane(image, mode, bin_factor=None):
     raise ValueError(f"Unknown saved_image_mode {mode!r}")
 
 
+def reduce_ratio_plane(ratio, mode, bin_factor=None):
+    """(plane to store, pixels skipped) for a per-pixel ratio plane.
+
+    Like reduce_plane(), but binned and ROI mean averages skip non-finite
+    pixels (NaN where the reference was 0), as the live plot does
+    (zero_field_worker.mean_ratio()): one bad pixel no longer makes the
+    whole point (or bin) NaN. A bin or image with no finite pixel is NaN.
+    Full mode stores the plane unchanged and skips nothing."""
+    if mode == FULL:
+        return ratio, 0
+    ratio = np.asarray(ratio, dtype=np.float64)
+    if mode == ROI_MEAN:
+        finite = np.isfinite(ratio)
+        count = int(np.count_nonzero(finite))
+        value = float(ratio[finite].mean()) if count else float("nan")
+        return np.full((1, 1), value), int(ratio.size - count)
+    if mode == BINNED:
+        height, width = binned_shape(ratio.shape, bin_factor)
+        if height < 1 or width < 1:
+            raise ValueError(
+                f"Image {ratio.shape[0]} x {ratio.shape[1]} px is smaller than "
+                f"one {bin_factor} x {bin_factor} bin."
+            )
+        blocks = ratio[: height * bin_factor, : width * bin_factor]
+        finite = np.isfinite(blocks)
+        shape = (height, bin_factor, width, bin_factor)
+        sums = np.where(finite, blocks, 0.0).reshape(shape).sum(axis=(1, 3))
+        counts = finite.reshape(shape).sum(axis=(1, 3))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            plane = np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
+        return plane, int(blocks.size - np.count_nonzero(finite))
+    raise ValueError(f"Unknown saved_image_mode {mode!r}")
+
+
 def saved_shape(shape, mode, bin_factor=None):
     if mode == BINNED:
         return binned_shape(shape, bin_factor)
@@ -155,8 +283,15 @@ DEFINITIONS = {
             "pixel blocks (mean, so counts/pixel are unchanged). Trailing "
             "rows/columns that did not fill a block (binning_cropped_px: "
             "[rows, columns]) are not saved. ratio is the bin mean of the "
-            "per-pixel ratio. image_shape_acquired / image_shape_saved: "
-            "[height, width] before / after binning."
+            "per-pixel ratio over its finite pixels (NaN where the reference "
+            "was 0 is skipped; NaN only if no pixel of the bin is finite). "
+            "Image datasets are float32. image_shape_acquired / "
+            "image_shape_saved: [height, width] before / after binning."
+        ),
+        "ratio_pixels_skipped": (
+            "Per point: number of non-finite ratio pixels left out of the bin "
+            "means (in field order like data). A multi-scan average holds the "
+            "sum over its scans."
         ),
     },
     ROI_MEAN: {
@@ -167,8 +302,15 @@ DEFINITIONS = {
             "[x0, y0, x1, y1] in image pixels, i.e. the acquisition ROI "
             "roi_mean_acquisition_roi in sensor pixels; null = full sensor), "
             "the same region as the live 'Mean Fluorescence'. ratio is the "
-            "image mean of the per-pixel signal/reference ratio, as a full "
-            "file's ratio averaged over its pixels."
+            "image mean of the per-pixel signal/reference ratio over its "
+            "finite pixels (NaN where the reference was 0 is skipped), the "
+            "same value as the live plot; NaN only if no pixel is finite. "
+            "Stored as float64."
+        ),
+        "ratio_pixels_skipped": (
+            "Per point: number of non-finite ratio pixels left out of the "
+            "ratio's image mean (in field order like data). A multi-scan "
+            "average holds the sum over its scans."
         ),
         FRAME_MEANS: (
             "Dataset (roi_mean only): image mean of every single camera frame "
@@ -184,13 +326,14 @@ DEFINITIONS = {
 
 # ---- estimated size on disk ----------------------------------------------
 
-# gzip ratios (stored / raw) measured on the rig's files (2026-11-27, 41 x
-# 450 x 516 float64, 20 frames per point): count planes ~0.40, ratio planes
-# ~0.77. Binned planes are means of many more values and compress about as
-# badly as the ratio.
-_COUNTS_RATIO_FULL = 0.40
-_COUNTS_RATIO_BINNED = 0.77
-_RATIO_RATIO = 0.77
+# gzip ratios (stored / raw) of float32 planes, measured by re-writing the
+# rig's 293 MB file (2026-11-27, 41 x 450 x 516, 20 frames per point) as
+# float32 with the same chunking and gzip settings: count planes ~0.50, ratio
+# planes ~0.61; 4 x 4 binned planes ~0.59 for both. (As float64 they were
+# 0.40 and 0.77.) ROI mean planes are float64 and too small to compress.
+_COUNTS_RATIO_FULL = 0.50
+_RATIO_RATIO_FULL = 0.62
+_RATIO_BINNED = 0.59
 # Metadata JSON and HDF5 structure per file (measured in --sim; the
 # per-point lists dominate).
 _FILE_OVERHEAD_BYTES = 20_000
@@ -244,9 +387,13 @@ def estimate_run_bytes(config, image_shape):
             return None
         shape = saved_shape(image_shape, mode, factor)
         pixels = max(1, shape[0] * shape[1])
-        counts_ratio = _COUNTS_RATIO_FULL if mode == FULL else _COUNTS_RATIO_BINNED
-        ratio_ratio = _RATIO_RATIO
-    plane_bytes = points * pixels * 8
+        if mode == FULL:
+            counts_ratio, ratio_ratio = _COUNTS_RATIO_FULL, _RATIO_RATIO_FULL
+        else:
+            counts_ratio = ratio_ratio = _RATIO_BINNED
+    dtype = storage_dtype(mode)
+    value_bytes = 8 if dtype is None else np.dtype(dtype).itemsize
+    plane_bytes = points * pixels * value_bytes
 
     def file_bytes(counts_planes, ratio_planes, frame_scans):
         size = plane_bytes * (counts_planes * counts_ratio + ratio_planes * ratio_ratio)
@@ -254,7 +401,10 @@ def estimate_run_bytes(config, image_shape):
             size += points * frame_scans * repeats * 8 * (2 if reference else 1)
         return size + _FILE_OVERHEAD_BYTES + _FILE_OVERHEAD_PER_POINT * points
 
-    single = file_bytes(1 + reference, int(reference), 1)
+    # A single sweep's file (single-scan run, kept individual scans) has no
+    # ratio in full mode: it is recomputed from data / reference.
+    sweep_ratio_planes = 0 if omits_sweep_ratio(mode, reference) else int(reference)
+    single = file_bytes(1 + reference, sweep_ratio_planes, 1)
     if scans == 1:
         return int(single)
     average = file_bytes(

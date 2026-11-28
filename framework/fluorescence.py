@@ -11,4 +11,6 @@ def mean_fluorescence(frame, roi=None):
     ``roi`` is an optional software-analysis ROI.  A camera acquisition ROI
     must not be passed here: hardware-cropped frames are already local.
     """
-    return np.mean(extract_roi(frame, roi))
+    # float64 accumulator whatever the frame's dtype (float32 planes of a
+    # saved Zero Field file); identical to before for integer / float64.
+    return np.mean(extract_roi(frame, roi), dtype=np.float64)

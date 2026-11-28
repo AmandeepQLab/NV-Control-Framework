@@ -13,6 +13,7 @@ from framework.microwave_safety import ensure_rf_off, rf_off_problem
 from experiments.zero_field_experiment import ZeroFieldExperiment
 from framework.fluorescence import mean_fluorescence
 from framework.image_cube import merge_hdf5_metadata
+from framework import saved_image_data
 
 
 LOGGER = logging.getLogger(__name__)
@@ -31,10 +32,14 @@ def mean_ratio(ratio_plane):
 
 
 def ratio_curve(image_cube):
-    """(fields, mean ratio per point) from a cube's ``ratio`` dataset, in
-    the cube's own plane order -- the reference-mode counterpart of
-    mean_fluorescence_vs_field()."""
-    ratio = image_cube.extra_datasets["ratio"]
+    """(fields, mean ratio per point) from a cube's ratio (stored, or
+    recomputed from data / reference where the file omits it; see
+    saved_image_data.load_ratio()), in the cube's own plane order -- the
+    reference-mode counterpart of mean_fluorescence_vs_field(). Each point
+    is the mean over finite pixels, like the live plot."""
+    ratio = saved_image_data.load_ratio(image_cube)
+    if ratio is None:
+        raise ValueError("This cube has no ratio (reference was off).")
     fields = np.asarray(image_cube.scan_axis_values, dtype=np.float64)[: len(ratio)]
     return fields, np.array([mean_ratio(plane) for plane in ratio])
 

@@ -45,6 +45,8 @@ from framework import saved_image_data
 from framework.image_cube import ImageCube
 
 _NPZ_DATA_MEMBER_NAME = "data"
+# ImageCube's .npz name prefix for extra datasets (framework/image_cube.py).
+_NPZ_EXTRA_PREFIX = "extra_dataset__"
 
 
 def _is_hdf5_path(filename):
@@ -177,6 +179,7 @@ class _NpzPlaneSource:
         self.dtype = np.dtype(dtype)
         self._data_start = self._member.tell()
         self._plane_bytes = int(np.prod(self.shape[1:])) * self.dtype.itemsize
+        self.has_ratio = False  # legacy .npz scans: data only
 
     def read_plane(self, index):
         # ZipExtFile supports seeks for these uncompressed source members
@@ -207,9 +210,15 @@ class _Hdf5PlaneSource:
         _reject_roi_mean(self.path, metadata)
         _reject_reverse_sweep(self.path, metadata)
         self.metadata = metadata
+        # A ratio stored, or omitted with a recipe (full-mode single sweeps:
+        # recomputed as data / reference by saved_image_data).
+        self.has_ratio = self.shape[0] > 0 and self.read_ratio_plane(0) is not None
 
     def read_plane(self, index):
         return np.asarray(ImageCube.load_plane(self.path, index))
+
+    def read_ratio_plane(self, index):
+        return saved_image_data.load_ratio_plane(self.path, index)
 
     def close(self):
         pass  # ImageCube.load_plane opens and closes its own handle.
@@ -334,6 +343,14 @@ def _write_npz_static_members(archive, static, metadata):
     )
 
 
+def _finite_mean(values):
+    """Mean over finite values (NaN where a reference pixel was 0 is
+    skipped, as in the live plot); NaN if none is finite."""
+    values = np.asarray(values, dtype=np.float64)
+    values = values[np.isfinite(values)]
+    return float(values.mean()) if values.size else float("nan")
+
+
 def _frame_mean(plane, roi):
     if roi is None:
         return float(np.mean(plane))
@@ -364,8 +381,14 @@ def average_scans(scan_paths, output_path, report_path, *, roi=None, allow_parti
         scan_paths, allow_partial_scans=allow_partial_scans
     )
     try:
-        if dtype != np.dtype("float64"):
-            raise ValueError(f"Expected float64 scan data, received {dtype}.")
+        # float64 (files before 2026-11-28) or float32 (full / binned image
+        # files since). Averaged in float64 and written as float64 either way.
+        if dtype not in (np.dtype("float64"), np.dtype("float32")):
+            raise ValueError(f"Expected float64 or float32 scan data, received {dtype}.")
+        # The ratio is averaged too when every scan has one (stored, or
+        # recomputed from data / reference via saved_image_data): the mean of
+        # per-scan ratios, as the run's own average stores it.
+        with_ratio = all(getattr(source, "has_ratio", False) for source in sources)
 
         static = _read_static_members(scan_paths[0], allow_partial_scans=allow_partial_scans)
         metadata = dict(static["metadata"])
@@ -377,6 +400,12 @@ def average_scans(scan_paths, output_path, report_path, *, roi=None, allow_parti
                 "raw_scan_filenames": [path.name for path in scan_paths],
             }
         )
+        # The output is float64 and, with a ratio, stores it (the mean of
+        # per-scan ratios is not recomputable from the averaged planes).
+        if "image_dtype" in metadata:
+            metadata["image_dtype"] = "float64"
+        if with_ratio:
+            metadata.pop(saved_image_data.OMITTED_DATASETS, None)
         if roi is None and saved_image_data.file_mode(metadata) == saved_image_data.BINNED:
             # The acquisition ROI is in sensor pixels and doesn't apply to
             # binned planes: report over the whole saved plane.
@@ -390,28 +419,43 @@ def average_scans(scan_paths, output_path, report_path, *, roi=None, allow_parti
         partial_path = output_path.with_name(output_path.name + ".partial")
         plane_shape = shape[1:]
         roi_means = []
+        ratio_roi_means = []
         print(f"Averaging {len(scan_paths)} scans with one {plane_shape} plane in memory.")
 
+        def averaged(read):
+            average = None
+            for scan_index, source in enumerate(sources, start=1):
+                frame = read(source)
+                if average is None:
+                    average = np.array(frame, dtype=np.float64, copy=True)
+                else:
+                    average += (frame - average) / scan_index
+            return average
+
+        output_header = {"descr": np.dtype("float64").str, "fortran_order": False, "shape": shape}
         with zipfile.ZipFile(
             partial_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6
         ) as output_archive:
             with output_archive.open("data.npy", "w") as output_data:
-                np.lib.format.write_array_header_1_0(
-                    output_data,
-                    {"descr": dtype.str, "fortran_order": False, "shape": shape},
-                )
+                np.lib.format.write_array_header_1_0(output_data, output_header)
                 for point in range(shape[0]):
-                    average = None
-                    for scan_index, source in enumerate(sources, start=1):
-                        frame = source.read_plane(point)
-                        if average is None:
-                            average = np.array(frame, dtype=np.float64, copy=True)
-                        else:
-                            average += (frame - average) / scan_index
+                    average = averaged(lambda source: source.read_plane(point))
                     roi_means.append(float(np.mean(average[y0:y1, x0:x1])))
                     output_data.write(average.tobytes(order="C"))
                     if (point + 1) % 10 == 0 or point + 1 == shape[0]:
                         print(f"Averaged field point {point + 1}/{shape[0]}.")
+            if with_ratio:
+                # Read back by ImageCube.load() as extra_datasets["ratio"].
+                with output_archive.open(f"{_NPZ_EXTRA_PREFIX}ratio.npy", "w") as output_ratio:
+                    np.lib.format.write_array_header_1_0(output_ratio, output_header)
+                    for point in range(shape[0]):
+                        average = averaged(lambda source: source.read_ratio_plane(point))
+                        # Mean over finite pixels, like the live plot (NaN
+                        # where a reference pixel was 0 is skipped).
+                        ratio_roi_means.append(
+                            _finite_mean(average[y0:y1, x0:x1])
+                        )
+                        output_ratio.write(average.tobytes(order="C"))
 
             _write_npz_static_members(output_archive, static, metadata)
 
@@ -437,10 +481,17 @@ def average_scans(scan_paths, output_path, report_path, *, roi=None, allow_parti
         "",
         "Field (G)\tMean fluorescence (counts/pixel)",
     ]
-    lines.extend(
-        f"{field:.8g}\t{signal:.10g}"
-        for field, signal in zip(scan_axis_values, signals)
-    )
+    if ratio_roi_means:
+        lines[-1] += "\tMean signal/reference ratio (finite pixels)"
+        lines.extend(
+            f"{field:.8g}\t{signal:.10g}\t{ratio:.10g}"
+            for field, signal, ratio in zip(scan_axis_values, signals, ratio_roi_means)
+        )
+    else:
+        lines.extend(
+            f"{field:.8g}\t{signal:.10g}"
+            for field, signal in zip(scan_axis_values, signals)
+        )
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Average ImageCube saved: {output_path}")
     print(f"Report saved: {report_path}")
@@ -535,6 +586,8 @@ def package_averaged_planes(
             "raw_scan_filenames": [path.name for path in scan_paths],
         }
     )
+    if "image_dtype" in metadata:
+        metadata["image_dtype"] = str(dtype)
 
     partial_path = output_path.with_name(output_path.name + ".partial")
     with zipfile.ZipFile(

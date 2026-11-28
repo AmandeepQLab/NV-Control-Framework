@@ -82,12 +82,18 @@ class ImageCube:
         scan_axis_values=None,
         expected_planes=None,
         extra_datasets=None,
+        storage_dtype=None,
     ):
 
         # Named arrays saved alongside ``data`` as their own top-level HDF5
         # datasets (e.g. a Zero Field average's forward_average /
         # reverse_average), and read back by load(). Empty for most cubes.
         self.extra_datasets = {} if extra_datasets is None else dict(extra_datasets)
+
+        # dtype that floating-point arrays (data and extra datasets) are
+        # written as by save(), e.g. float32 for a Zero Field image file;
+        # None writes them as they are. The cube in memory is never cast.
+        self.storage_dtype = None if storage_dtype is None else np.dtype(storage_dtype)
 
         # When the plane count is known upfront (a scan with a fixed number
         # of points), add() fills a buffer allocated once on the first frame
@@ -229,16 +235,24 @@ class ImageCube:
         else:
             self._save_npz(filename)
 
+    def _stored(self, value):
+        """*value* as written to disk: cast to storage_dtype if it is a
+        floating-point array and a storage dtype is set."""
+        value = np.asarray(value)
+        if self.storage_dtype is not None and np.issubdtype(value.dtype, np.floating):
+            return value.astype(self.storage_dtype, copy=False)
+        return value
+
     def _save_npz(self, filename):
 
         extras = {}
         for name, value in self.extra_datasets.items():
             _validate_extra_dataset_name(name)
-            extras[_NPZ_EXTRA_PREFIX + name] = np.asarray(value)
+            extras[_NPZ_EXTRA_PREFIX + name] = self._stored(value)
         np.savez(
             filename,
             **extras,
-            data=self.data,
+            data=self._stored(self.data),
             axes=np.array(self.axes, dtype=object),
             metadata=np.array(self.metadata, dtype=object),
             experiment_type=self.experiment_type,
@@ -248,7 +262,7 @@ class ImageCube:
         )
 
     def _save_hdf5(self, filename):
-        data = np.asarray(self.data)
+        data = self._stored(self.data)
 
         # One image plane per chunk, matching plane-wise access: for arrays
         # with multiple leading dimensions, each leading-index combination
@@ -273,7 +287,7 @@ class ImageCube:
 
             for name, value in self.extra_datasets.items():
                 _validate_extra_dataset_name(name)
-                value = np.asarray(value)
+                value = self._stored(value)
                 extra_kwargs = {}
                 if value.ndim >= 3 and all(dim > 0 for dim in value.shape):
                     extra_kwargs.update(
@@ -476,8 +490,9 @@ class ImageCube:
         return tuple(shape)
 
     @staticmethod
-    def load_plane(filename, index):
-        """Return one frame (``data[index]``) without loading the full cube.
+    def load_plane(filename, index, name=_HDF5_DATA_KEY):
+        """Return one frame (``data[index]``, or plane *index* of the extra
+        dataset *name*) without loading the full cube.
 
         HDF5 only.  ``.npz`` has no efficient single-plane read path through
         the public numpy API — ``np.load`` on a zip member materializes the
@@ -491,7 +506,7 @@ class ImageCube:
                 "files; .npz has no efficient single-plane read path."
             )
         with h5py.File(filename, "r") as handle:
-            return handle[_HDF5_DATA_KEY][index, ...]
+            return handle[name][index, ...]
 
     # =====================================================
     # STRING REPRESENTATION

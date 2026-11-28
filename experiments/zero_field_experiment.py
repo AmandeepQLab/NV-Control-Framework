@@ -137,6 +137,12 @@ class ZeroFieldExperiment(ScanExperiment):
         self.magnet = magnet
         self.saved_image_mode = saved_image_mode
         self.bin_factor = bin_factor
+        # dtype the image datasets are written as (float32 in full and
+        # binned modes); memory, the ratio and the averages stay float64.
+        self._storage_dtype = saved_image_data.storage_dtype(saved_image_mode)
+        # Per point of the current sweep: non-finite ratio pixels skipped by
+        # the binned / ROI mean averages of the ratio (reduce_ratio_plane()).
+        self.ratio_pixels_skipped = []
         # (height, width) of the acquired frames, from the first point.
         self._acquired_image_shape = None
         # Per-frame image means of the newest acquire_frame() call, and per
@@ -538,6 +544,10 @@ class ZeroFieldExperiment(ScanExperiment):
                     list(p) for p in self.reference_model_polarity
                 ],
             })
+            if self.saved_image_mode != saved_image_data.FULL:
+                metadata["ratio_pixels_skipped"] = [
+                    int(n) for n in self.ratio_pixels_skipped
+                ]
         return metadata
 
     # Per-point lists that follow the field order of a sweep, and so are
@@ -556,6 +566,7 @@ class ZeroFieldExperiment(ScanExperiment):
         "reference_relay_flip_axes",
         "reference_model_field_vector_mT",
         "reference_model_polarity",
+        "ratio_pixels_skipped",
     )
 
     # Extra datasets holding one plane per point, in the same order as
@@ -572,7 +583,20 @@ class ZeroFieldExperiment(ScanExperiment):
     # Keys describing one sweep only; dropped from a multi-scan average,
     # which records them per scan instead (scan_point_times_s,
     # scan_reference_point_times_s, scan_directions).
-    _PER_SWEEP_ONLY_KEYS = ("point_time_s", "sweep_direction", "reference_point_time_s")
+    # omitted_datasets: a single sweep's ratio is left out in full mode
+    # (exactly data / reference); a multi-scan average stores its ratio.
+    _PER_SWEEP_ONLY_KEYS = (
+        "point_time_s", "sweep_direction", "reference_point_time_s",
+        saved_image_data.OMITTED_DATASETS,
+    )
+
+    def _omits_sweep_ratio(self):
+        """Whether this run's single-sweep cubes and files leave out
+        ``ratio`` (full mode with the reference on; see
+        saved_image_data.omits_sweep_ratio())."""
+        return saved_image_data.omits_sweep_ratio(
+            self.saved_image_mode, self.reference_enabled
+        )
 
     @staticmethod
     def scan_is_reversed(scan_index, alternate_direction):
@@ -632,10 +656,10 @@ class ZeroFieldExperiment(ScanExperiment):
         self._direction_counts[direction] += 1
         count = self._direction_counts[direction]
         sources = [(self._direction_averages, ordered_cube.data)]
-        if self.reference_enabled and "ratio" in ordered_cube.extra_datasets:
-            sources.append(
-                (self._ratio_direction_averages, ordered_cube.extra_datasets["ratio"])
-            )
+        # Stored, or recomputed from the sweep's float64 planes (full mode).
+        ratio = saved_image_data.load_ratio(ordered_cube) if self.reference_enabled else None
+        if ratio is not None:
+            sources.append((self._ratio_direction_averages, ratio))
         for averages, current in sources:
             if averages[direction] is None:
                 averages[direction] = np.array(current, dtype=np.float64, copy=True)
@@ -656,11 +680,17 @@ class ZeroFieldExperiment(ScanExperiment):
         """Fold one completed scan's reference / ratio planes into the
         multi-scan average, per field point, like ``data``."""
         for name in cls._PER_POINT_EXTRA_KEYS:
-            if name in averaged_cube.extra_datasets and name in ordered_cube.extra_datasets:
+            if name not in averaged_cube.extra_datasets:
+                continue
+            if name == saved_image_data.RATIO:
+                # A full-mode sweep has no stored ratio: recomputed, exactly,
+                # from its float64 data / reference.
+                current = saved_image_data.load_ratio(ordered_cube)
+            else:
+                current = ordered_cube.extra_datasets.get(name)
+            if current is not None:
                 cls._update_running_average(
-                    averaged_cube.extra_datasets[name],
-                    ordered_cube.extra_datasets[name],
-                    scan_count,
+                    averaged_cube.extra_datasets[name], current, scan_count
                 )
         # Per-frame means are kept per scan, not averaged: (points, scans,
         # frames), scans in completion order.
@@ -673,6 +703,20 @@ class ZeroFieldExperiment(ScanExperiment):
                     ),
                     axis=1,
                 )
+
+    @staticmethod
+    def _merge_ratio_pixels_skipped(averaged_cube, acquired_cube):
+        """A multi-scan average's ratio_pixels_skipped is the per-point sum
+        over its scans (both lists already in field order)."""
+        key = "ratio_pixels_skipped"
+        average = averaged_cube.metadata.get(key)
+        current = acquired_cube.metadata.get(key)
+        if average is None or current is None:
+            return
+        averaged_cube.metadata = {
+            **averaged_cube.metadata,
+            key: [int(a) + int(b) for a, b in zip(average, current)],
+        }
 
     @staticmethod
     def _merge_reference_metadata(averaged_cube, acquired_cube, scan_count):
@@ -975,6 +1019,7 @@ class ZeroFieldExperiment(ScanExperiment):
                             self._merge_reference_metadata(
                                 averaged_cube, ordered_cube, completed_scans
                             )
+                            self._merge_ratio_pixels_skipped(averaged_cube, ordered_cube)
                         if scan_count > 1:
                             self._record_completed_scan(
                                 averaged_cube, ordered_cube, reversed_sweep
@@ -1070,6 +1115,7 @@ class ZeroFieldExperiment(ScanExperiment):
             scan_axis_unit=self.scan_axis_unit,
             scan_axis_values=[],
             expected_planes=self.field_points,
+            storage_dtype=self._storage_dtype,
         )
         self._stream_writer = None
         self._last_scan_stream_path = None
@@ -1088,6 +1134,7 @@ class ZeroFieldExperiment(ScanExperiment):
         self.reference_model_polarity = []
         self.frame_means = []
         self.reference_frame_means = []
+        self.ratio_pixels_skipped = []
         self._ratio_zero_reference_pixels = 0
         self.latest_ratio = None
         self._last_half_vector_mT = None
@@ -1095,9 +1142,11 @@ class ZeroFieldExperiment(ScanExperiment):
             ImageCube(data=None, expected_planes=self.field_points)
             if self.reference_enabled else None
         )
+        # Full mode keeps no per-sweep ratio planes (recomputed from data /
+        # reference when needed); the live display uses latest_ratio.
         self._ratio_cube = (
             ImageCube(data=None, expected_planes=self.field_points)
-            if self.reference_enabled else None
+            if self.reference_enabled and not self._omits_sweep_ratio() else None
         )
         self._sweep_t0 = time.perf_counter()
 
@@ -1124,6 +1173,7 @@ class ZeroFieldExperiment(ScanExperiment):
                         scan_axis_unit=self.scan_axis_unit,
                         scan_axis_values=self.scan_vector,
                         metadata=dict(self.metadata),
+                        dtype=self._storage_dtype,
                     )
                     self._last_scan_stream_path = stream_path
 
@@ -1173,7 +1223,11 @@ class ZeroFieldExperiment(ScanExperiment):
                 stored_image = self._stored_plane(averaged_image)
                 if self.reference_enabled:
                     stored_reference = self._stored_plane(reference_image)
-                    stored_ratio = self._stored_plane(ratio)
+                    # Binned / ROI mean average the ratio over its finite
+                    # pixels and count the rest; full mode stores none.
+                    stored_ratio, ratio_skipped = saved_image_data.reduce_ratio_plane(
+                        ratio, self.saved_image_mode, self.bin_factor
+                    )
                 keep_frame_means = self.saved_image_mode == saved_image_data.ROI_MEAN
 
                 # Store measurement exactly once for this field value.
@@ -1188,7 +1242,9 @@ class ZeroFieldExperiment(ScanExperiment):
                 if self.reference_enabled:
                     self.reference_frame_means.append(reference_frame_means)
                     self._reference_cube.add(stored_reference)
-                    self._ratio_cube.add(stored_ratio)
+                    if self._ratio_cube is not None:
+                        self._ratio_cube.add(stored_ratio)
+                        self.ratio_pixels_skipped.append(ratio_skipped)
                     self.reference_order.append("RS" if reference_first else "SR")
                     self.reference_point_time_s.append(reference_time)
                     self.reference_relay_flip_occurred.append(bool(reference_flipped))
@@ -1201,11 +1257,12 @@ class ZeroFieldExperiment(ScanExperiment):
                         # write_plane) then never counts a point whose
                         # reference / ratio planes are missing.
                         self._stream_writer.write_extra_plane(
-                            "reference", point_index, stored_reference
+                            "reference", point_index, self._disk_plane(stored_reference)
                         )
-                        self._stream_writer.write_extra_plane(
-                            "ratio", point_index, stored_ratio
-                        )
+                        if self._ratio_cube is not None:
+                            self._stream_writer.write_extra_plane(
+                                "ratio", point_index, self._disk_plane(stored_ratio)
+                            )
                 if self._stream_writer is not None and keep_frame_means:
                     # Also before the data plane, for the same reason.
                     self._stream_writer.write_extra_plane(
@@ -1281,6 +1338,7 @@ class ZeroFieldExperiment(ScanExperiment):
                 self.reference_relay_flip_occurred, self.reference_relay_flip_axes,
                 self.reference_model_field_vector_mT, self.reference_model_polarity,
                 self.frame_means, self.reference_frame_means,
+                self.ratio_pixels_skipped,
             ):
                 del per_point[frame_count:]
             keep_frame_means = self.saved_image_mode == saved_image_data.ROI_MEAN
@@ -1293,6 +1351,8 @@ class ZeroFieldExperiment(ScanExperiment):
                         ("reference", self._reference_cube),
                         ("ratio", self._ratio_cube),
                     ):
+                        if cube is None:
+                            continue  # ratio omitted (full mode)
                         cube.truncate(frame_count)
                         extras[name] = cube.data
                 if frame_count and keep_frame_means:
@@ -1404,6 +1464,13 @@ class ZeroFieldExperiment(ScanExperiment):
             frame_means = np.full(self.averages, np.nan)
         return image, flipped, snapshot, midpoint, np.asarray(frame_means, dtype=np.float64)
 
+    def _disk_plane(self, plane):
+        """*plane* as streamed to disk: cast to the storage dtype (float32
+        in full / binned modes). The cube in memory keeps float64."""
+        if self._storage_dtype is None:
+            return plane
+        return np.asarray(plane).astype(self._storage_dtype, copy=False)
+
     def _stored_plane(self, plane):
         """The plane to write for *plane* in this run's saved-image mode
         (the plane itself in full mode)."""
@@ -1434,6 +1501,18 @@ class ZeroFieldExperiment(ScanExperiment):
             for key, value in copy.deepcopy(acquired_cube.metadata).items()
             if key not in self._PER_SWEEP_ONLY_KEYS
         }
+        extras = {
+            name: np.array(value, dtype=np.float64, copy=True)
+            for name, value in acquired_cube.extra_datasets.items()
+            if name in self._PER_POINT_EXTRA_KEYS + self._PER_POINT_SCAN_KEYS
+        }
+        if self.reference_enabled and saved_image_data.RATIO not in extras:
+            # The average stores the mean of per-scan ratios, which is not
+            # recomputable from the averaged planes; start it from this
+            # sweep's (recomputed) ratio.
+            ratio = saved_image_data.load_ratio(acquired_cube)
+            if ratio is not None:
+                extras[saved_image_data.RATIO] = np.array(ratio, dtype=np.float64, copy=True)
         return ImageCube(
             data=np.array(acquired_cube.data, dtype=np.float64, copy=True),
             axes=copy.deepcopy(acquired_cube.axes),
@@ -1443,11 +1522,8 @@ class ZeroFieldExperiment(ScanExperiment):
             scan_axis_unit=acquired_cube.scan_axis_unit,
             scan_axis_values=copy.deepcopy(acquired_cube.scan_axis_values),
             # Running averages of the reference / ratio planes, owned copies.
-            extra_datasets={
-                name: np.array(value, dtype=np.float64, copy=True)
-                for name, value in acquired_cube.extra_datasets.items()
-                if name in self._PER_POINT_EXTRA_KEYS + self._PER_POINT_SCAN_KEYS
-            },
+            extra_datasets=extras,
+            storage_dtype=self._storage_dtype,
         )
 
     @staticmethod
@@ -1515,9 +1591,13 @@ class ZeroFieldExperiment(ScanExperiment):
             "signal), same plane order and averaging as data."
         ),
         "ratio": (
-            "Dataset: per-pixel data / reference for each point (float64). "
-            "NaN where the reference was 0. A multi-scan average is the mean "
-            "of per-scan ratios, as ODMR averages ON/OFF ratios."
+            "Dataset: per-pixel data / reference for each point (computed in "
+            "float64; written as float32 in full and binned modes). NaN where "
+            "the reference was 0. A multi-scan average is the mean of "
+            "per-scan ratios, as ODMR averages ON/OFF ratios, so it is not "
+            "data / reference of the averaged planes. A single scan or raw "
+            "scan file in full mode does not store it (see "
+            "omitted_datasets): there it is exactly data / reference."
         ),
         "ratio_forward_average": (
             "Dataset (alternate_direction on): mean ratio of forward scans, "
@@ -1654,6 +1734,20 @@ class ZeroFieldExperiment(ScanExperiment):
             definitions = dict(metadata["field_value_definitions"])
             definitions.update(self._REFERENCE_DEFINITIONS)
             metadata["field_value_definitions"] = definitions
+        if self._omits_sweep_ratio():
+            # Recorded from the start (it is in the streamed file's opening
+            # metadata), so even a crashed sweep's file says how to rebuild
+            # its ratio. Dropped from a multi-scan average, which stores one.
+            metadata[saved_image_data.OMITTED_DATASETS] = {
+                saved_image_data.RATIO: saved_image_data.RATIO_RECIPE,
+            }
+            definitions = dict(metadata["field_value_definitions"])
+            definitions[saved_image_data.OMITTED_DATASETS] = (
+                "Datasets this file deliberately does not store, each with how "
+                "to recompute it from the stored ones. load_ratio() in "
+                "framework/saved_image_data.py does it."
+            )
+            metadata["field_value_definitions"] = definitions
         if self.saved_image_mode in saved_image_data.DEFINITIONS:
             definitions = dict(metadata["field_value_definitions"])
             definitions.update(saved_image_data.DEFINITIONS[self.saved_image_mode])
@@ -1682,7 +1776,9 @@ class ZeroFieldExperiment(ScanExperiment):
                 {
                     "image_height_px": int(data.shape[1]),
                     "image_width_px": int(data.shape[2]),
-                    "image_dtype": str(data.dtype),
+                    # The dtype of the planes in the file (float32 in full /
+                    # binned modes); the cube in memory is float64.
+                    "image_dtype": self._image_dtype_text(image_cube),
                 }
             )
         image_cube.metadata = metadata
@@ -1730,7 +1826,7 @@ class ZeroFieldExperiment(ScanExperiment):
             raise ValueError(
                 "Zero Field image dimensions do not match ImageCube metadata."
             )
-        if metadata.get("image_dtype") != str(data.dtype):
+        if metadata.get("image_dtype") != self._image_dtype_text(image_cube):
             raise ValueError(
                 "Zero Field image dtype does not match ImageCube metadata."
             )
@@ -1746,6 +1842,13 @@ class ZeroFieldExperiment(ScanExperiment):
                 raise ValueError(
                     f"Zero Field {name} rows do not match the data planes."
                 )
+
+    @staticmethod
+    def _image_dtype_text(image_cube):
+        dtype = getattr(image_cube, "storage_dtype", None)
+        if dtype is not None and np.issubdtype(image_cube.data.dtype, np.floating):
+            return str(np.dtype(dtype))
+        return str(image_cube.data.dtype)
 
     def _camera_setting(self, attribute):
         value = getattr(self.camera, attribute, None)

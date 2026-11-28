@@ -226,7 +226,10 @@ class ZeroFieldAveragingTests(unittest.TestCase):
         self.assertEqual(cube.metadata["averages_per_point"], 2)
         self.assertEqual(cube.metadata["image_height_px"], 2)
         self.assertEqual(cube.metadata["image_width_px"], 2)
-        self.assertEqual(cube.metadata["image_dtype"], str(cube.data.dtype))
+        # image_dtype is the dtype written to disk (float32 in full mode);
+        # the cube in memory stays float64.
+        self.assertEqual(cube.data.dtype, np.float64)
+        self.assertEqual(cube.metadata["image_dtype"], "float32")
         self.assertEqual(len(live_updates), 2)
         np.testing.assert_allclose(
             [image for _, image in live_updates], cube.data

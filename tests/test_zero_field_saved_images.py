@@ -74,11 +74,23 @@ def config_for(mode="full", factor=2, reference=True, scans=1, alternate=False,
     }
 
 
-def run_worker(directory, config, name="run"):
+class ZeroReferencePixelCamera(PatternCamera):
+    """PatternCamera whose pixel (0, 0) reads 0 at the reference field, so
+    that pixel's ratio is NaN (division by a zero reference)."""
+
+    def snap(self):
+        at_reference = abs(self.magnet.current["x"] * 10.0 - REFERENCE_GAUSS) < 1e-9
+        frame = super().snap()
+        if at_reference:
+            frame[0, 0] = 0
+        return frame
+
+
+def run_worker(directory, config, name="run", camera_class=PatternCamera):
     """Run the real worker path (streaming, averaging, saving) synchronously.
     Returns (output path, cube, magnet commands, live updates)."""
     magnet = RecordingMagnet()
-    camera = PatternCamera(magnet)
+    camera = camera_class(magnet)
     scans = config["num_scans"] if config["averaging_enabled"] else 1
     suffix = "_average" if scans > 1 else ""
     output = Path(directory) / f"{name}{suffix}.h5"
@@ -95,6 +107,15 @@ def run_worker(directory, config, name="run"):
     if errors:
         raise AssertionError(errors)
     return output, finished[0], magnet.commands, live
+
+
+def dataset(cube, name):
+    """data, an extra dataset, or the ratio (stored or recomputed)."""
+    if name == "data":
+        return cube.data
+    if name == "ratio":
+        return saved_image_data.load_ratio(cube)
+    return cube.extra_datasets[name]
 
 
 def per_point(array):
@@ -115,15 +136,21 @@ class SameAcquisitionAllModesTests(unittest.TestCase):
         return runs
 
     def _assert_same_per_point(self, runs, names):
+        """In memory (float64) the modes agree to 1e-12; the files (float32
+        image datasets in full / binned mode) agree with that to 1e-6."""
+        memory = {mode: run[1] for mode, run in runs.items()}
         cubes = {mode: ImageCube.load(path) for mode, (path, *_rest) in runs.items()}
-        full = cubes["full"]
+        full = memory["full"]
         for name in names:
-            reference = per_point(full.data if name == "data" else full.extra_datasets[name])
+            reference = per_point(dataset(full, name))
             for mode in ("binned", "roi_mean"):
-                cube = cubes[mode]
-                values = per_point(cube.data if name == "data" else cube.extra_datasets[name])
-                np.testing.assert_allclose(values, reference, rtol=1e-12, atol=0,
-                                           err_msg=f"{name} in {mode}")
+                np.testing.assert_allclose(per_point(dataset(memory[mode], name)), reference,
+                                           rtol=1e-12, atol=0,
+                                           err_msg=f"{name} in {mode} (memory)")
+            for mode in ("full", "binned", "roi_mean"):
+                np.testing.assert_allclose(per_point(dataset(cubes[mode], name)), reference,
+                                           rtol=1e-6, atol=0,
+                                           err_msg=f"{name} in {mode} (file)")
         return cubes
 
     def test_single_scan_streamed_file(self):
@@ -142,7 +169,7 @@ class SameAcquisitionAllModesTests(unittest.TestCase):
             self.assertEqual(raw.metadata["saved_image_mode"], mode)
             full_raw = ImageCube.load(runs["full"][0].with_name("full_scan_002.h5"))
             np.testing.assert_allclose(per_point(raw.data), per_point(full_raw.data),
-                                       rtol=1e-12)
+                                       rtol=1e-6)
 
     def test_without_reference(self):
         runs = self._three(reference=False)
@@ -211,20 +238,20 @@ class FileContentTests(unittest.TestCase):
         self.assertEqual(loaded.extra_datasets["frame_means"].shape, (POINTS, 1, REPEATS))
 
     def test_binned_images_are_block_means_of_the_full_images(self):
-        full_path, _, _, _ = run_worker(self.directory, config_for(mode="full"), "f")
-        full = ImageCube.load(full_path)
+        # The float64 full cube in memory (its file is float32).
+        _, full, _, _ = run_worker(self.directory, config_for(mode="full"), "f")
         for factor in saved_image_data.BIN_FACTORS:
             with self.subTest(factor=factor):
                 path, _, _, _ = run_worker(
                     self.directory, config_for(mode="binned", factor=factor), f"b{factor}")
                 binned = ImageCube.load(path)
                 for name in ("data", "reference", "ratio"):
-                    source = full.data if name == "data" else full.extra_datasets[name]
-                    stored = binned.data if name == "data" else binned.extra_datasets[name]
-                    expected = source.reshape(
+                    stored = dataset(binned, name)
+                    self.assertEqual(stored.dtype, np.float32, name)
+                    expected = np.asarray(dataset(full, name)).reshape(
                         POINTS, HEIGHT // factor, factor, WIDTH // factor, factor
                     ).mean(axis=(2, 4))
-                    np.testing.assert_allclose(stored, expected, rtol=1e-12)
+                    np.testing.assert_allclose(stored, expected, rtol=1e-6)
                 m = binned.metadata
                 self.assertEqual(m["saved_image_mode"], "binned")
                 self.assertEqual(m["bin_factor"], factor)
@@ -236,9 +263,18 @@ class FileContentTests(unittest.TestCase):
     def test_full_mode_layout_is_unchanged(self):
         path, _, _, _ = run_worker(self.directory, config_for(mode="full"))
         loaded = ImageCube.load(path)
-        self.assertEqual(sorted(loaded.extra_datasets), ["ratio", "reference"])
+        # A single sweep in full mode: the ratio is omitted (exactly
+        # data / reference) and the images are float32.
+        self.assertEqual(sorted(loaded.extra_datasets), ["reference"])
         self.assertEqual(loaded.data.shape, (POINTS, HEIGHT, WIDTH))
+        self.assertEqual(loaded.data.dtype, np.float32)
+        self.assertEqual(loaded.extra_datasets["reference"].dtype, np.float32)
         m = loaded.metadata
+        self.assertEqual(m["image_dtype"], "float32")
+        self.assertEqual(list(m["omitted_datasets"]), ["ratio"])
+        self.assertIn("data / reference", m["omitted_datasets"]["ratio"])
+        self.assertIn("omitted_datasets", m["field_value_definitions"])
+        self.assertNotIn("ratio_pixels_skipped", m)
         self.assertEqual((m["saved_image_mode"], m["bin_factor"]), ("full", None))
         self.assertEqual(m["image_shape_saved"], [HEIGHT, WIDTH])
         self.assertNotIn("roi_mean_region_px", m)
@@ -251,7 +287,7 @@ class FileContentTests(unittest.TestCase):
                 self.directory, config_for(mode=mode, factor=4, points=21), mode)
             sizes[mode] = path.stat().st_size
         self.assertLess(sizes["binned"], sizes["full"] / 4)
-        self.assertLess(sizes["roi_mean"], sizes["full"] / 20)
+        self.assertLess(sizes["roi_mean"], sizes["full"] / 10)
 
     def test_save_data_of_an_unsaved_run_keeps_the_mode(self):
         config = config_for(mode="roi_mean")
@@ -311,11 +347,12 @@ class ReduceAndEstimateTests(unittest.TestCase):
 
     def test_estimate_matches_the_rig_file(self):
         # 2026-11-27 rig run: 41 points, 20 frames, reference on, 2 scans,
-        # alternating, 450 x 516 px: 293 MB on disk.
+        # alternating, 450 x 516 px: 293 MB on disk as float64; its seven
+        # datasets re-written as float32 (same chunks / gzip) total 146 MB.
         config = config_for(reference=True, scans=2, alternate=True, points=41)
         config["averages"] = 20
         estimate = saved_image_data.estimate_run_bytes(config, (450, 516))
-        self.assertLess(abs(estimate - 293e6) / 293e6, 0.10)
+        self.assertLess(abs(estimate - 146e6) / 146e6, 0.10)
         config["saved_image_mode"] = "binned"
         config["bin_factor"] = 4
         self.assertLess(saved_image_data.estimate_run_bytes(config, (450, 516)), 0.1 * estimate)
@@ -413,8 +450,9 @@ class ReaderTests(unittest.TestCase):
             curves[mode] = (signals, ratios)
             self.assertEqual(len(fields), POINTS)
         for mode in ("binned", "roi_mean"):
-            np.testing.assert_allclose(curves[mode][0], curves["full"][0], rtol=1e-12)
-            np.testing.assert_allclose(curves[mode][1], curves["full"][1], rtol=1e-12)
+            # float32 files (full, binned) against float64 (ROI mean).
+            np.testing.assert_allclose(curves[mode][0], curves["full"][0], rtol=1e-6)
+            np.testing.assert_allclose(curves[mode][1], curves["full"][1], rtol=1e-6)
 
     def test_analysis_averaging_refuses_roi_mean_with_a_clear_message(self):
         out = Path(self._directory.name) / "avg.npz"
@@ -534,6 +572,205 @@ class WindowTests(unittest.TestCase):
             window.widget.saved_image_mode_combo.setCurrentIndex(
                 window.widget.saved_image_mode_combo.findData("roi_mean"))
         self.assertEqual(window.widget.get_config()["saved_image_mode"], "roi_mean")
+
+
+
+class Float32StorageTests(unittest.TestCase):
+    """Full and binned files hold float32 image datasets; per-point means
+    agree with the float64 values to 1e-6 relative."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def test_per_point_means_within_1e_6_of_float64(self):
+        for mode, factor in (("full", 2), ("binned", 4)):
+            with self.subTest(mode=mode):
+                path, memory, _, _ = run_worker(
+                    self.directory,
+                    config_for(mode=mode, factor=factor, scans=2, alternate=True, raw=True),
+                    mode)
+                loaded = ImageCube.load(path)
+                self.assertEqual(set(loaded.extra_datasets) | {"data"}, set(IMAGE_DATASETS))
+                self.assertEqual(loaded.metadata["image_dtype"], "float32")
+                for name in IMAGE_DATASETS:
+                    stored = dataset(loaded, name)
+                    self.assertEqual(stored.dtype, np.float32, name)
+                    in_memory = np.asarray(dataset(memory, name))
+                    self.assertEqual(in_memory.dtype, np.float64, name)
+                    relative = np.abs(per_point(stored) / per_point(in_memory) - 1.0)
+                    self.assertLessEqual(relative.max(), 1e-6, name)
+                # Raw scan files too.
+                raw = ImageCube.load(path.with_name(f"{mode}_scan_001.h5"))
+                self.assertEqual(raw.data.dtype, np.float32)
+
+    def test_roi_mean_files_stay_float64(self):
+        path, _, _, _ = run_worker(self.directory, config_for(mode="roi_mean"))
+        loaded = ImageCube.load(path)
+        for name in ("data", "reference", "ratio"):
+            self.assertEqual(dataset(loaded, name).dtype, np.float64, name)
+        self.assertNotIn("omitted_datasets", loaded.metadata)
+
+    def test_save_data_writes_float32(self):
+        _, cube, _, _ = run_worker(self.directory, config_for(mode="full", reference=False))
+        self.assertEqual(cube.data.dtype, np.float64)  # memory is not cast
+        target = Path(self.directory) / "saved_later.h5"
+        cube.save(target)
+        self.assertEqual(ImageCube.load(target).data.dtype, np.float32)
+
+
+class OmittedRatioTests(unittest.TestCase):
+    """A single full-mode sweep stores no ratio: it is exactly data /
+    reference, rebuilt by load_ratio(). Every other ratio is stored."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def test_recomputed_ratio_is_exactly_the_acquired_one(self):
+        magnet = RecordingMagnet()
+        planes = []
+        holder = {}
+        experiment = ZeroFieldExperiment(
+            hardware_manager=None, camera=PatternCamera(magnet), magnet=magnet,
+            field_start=-1.0, field_stop=1.0, field_points=POINTS, field_axis="X",
+            averages=REPEATS, reference_enabled=True,
+            reference_field_gauss=REFERENCE_GAUSS,
+            live_update_callback=lambda *_: planes.append(
+                holder["experiment"].latest_ratio.copy()),
+        )
+        holder["experiment"] = experiment
+        cube = experiment.run()
+        self.assertNotIn("ratio", cube.extra_datasets)
+        # Bit for bit, from the float64 planes in memory.
+        np.testing.assert_array_equal(saved_image_data.load_ratio(cube), np.stack(planes))
+
+    def test_file_recompute_and_plane_reader_agree(self):
+        path, memory, _, live = run_worker(self.directory, config_for(mode="full"))
+        loaded = ImageCube.load(path)
+        ratio = saved_image_data.load_ratio(loaded)
+        np.testing.assert_allclose(ratio, saved_image_data.load_ratio(memory), rtol=1e-6)
+        for index in range(POINTS):
+            np.testing.assert_array_equal(
+                saved_image_data.load_ratio_plane(path, index), ratio[index])
+        # The curve from the file equals the live plot to float32 precision.
+        _, curve = ratio_curve(loaded)
+        np.testing.assert_allclose(curve, [signal for _, signal, _ in live], rtol=1e-6)
+
+    def test_average_and_reduced_modes_store_their_ratios(self):
+        for config in (config_for(mode="full", scans=2, alternate=True),
+                       config_for(mode="binned"), config_for(mode="roi_mean")):
+            with self.subTest(mode=config["saved_image_mode"], scans=config["num_scans"]):
+                path, _, _, _ = run_worker(self.directory, config, "keep")
+                loaded = ImageCube.load(path)
+                self.assertIn("ratio", loaded.extra_datasets)
+                self.assertNotIn("omitted_datasets", loaded.metadata)
+
+    def test_old_float64_file_with_ratio_loads_unchanged(self):
+        data = np.full((3, 4, 4), 2.0)
+        reference = np.full((3, 4, 4), 4.0)
+        stored_ratio = np.full((3, 4, 4), 0.25)  # deliberately not data / reference
+        path = Path(self.directory) / "old.h5"
+        ImageCube(data=data, scan_axis_values=[0.0, 1.0, 2.0],
+                  metadata={"reference_enabled": True},
+                  extra_datasets={"reference": reference, "ratio": stored_ratio}).save(path)
+        loaded = ImageCube.load(path)
+        self.assertEqual(loaded.data.dtype, np.float64)
+        ratio = saved_image_data.load_ratio(loaded)
+        self.assertEqual(ratio.dtype, np.float64)
+        np.testing.assert_array_equal(ratio, stored_ratio)
+        np.testing.assert_array_equal(saved_image_data.load_ratio_plane(path, 1), stored_ratio[1])
+        _, curve = ratio_curve(loaded)
+        np.testing.assert_array_equal(curve, [0.25] * 3)
+
+    def test_no_reference_means_no_ratio(self):
+        path, _, _, _ = run_worker(self.directory, config_for(reference=False))
+        self.assertIsNone(saved_image_data.load_ratio(ImageCube.load(path)))
+        self.assertIsNone(saved_image_data.load_ratio_plane(path, 0))
+
+    def test_averaging_tool_averages_the_recomputed_ratio(self):
+        paths = [run_worker(self.directory, config_for(mode="full"), f"s{i}")[0]
+                 for i in range(2)]
+        out = Path(self.directory) / "avg.npz"
+        report = Path(self.directory) / "avg.txt"
+        zero_field_averaging.average_scans(paths, out, report, roi=(0, 0, WIDTH, HEIGHT))
+        averaged = ImageCube.load(out)
+        self.assertEqual(averaged.data.dtype, np.float64)
+        expected = 0.5 * sum(saved_image_data.load_ratio(ImageCube.load(p)) for p in paths)
+        np.testing.assert_allclose(averaged.extra_datasets["ratio"], expected, rtol=1e-12)
+        self.assertNotIn("omitted_datasets", averaged.metadata)
+        self.assertEqual(averaged.metadata["image_dtype"], "float64")
+        text = report.read_text(encoding="utf-8")
+        self.assertIn("Mean signal/reference ratio (finite pixels)", text)
+
+
+class RatioNaNTests(unittest.TestCase):
+    """A zero reference pixel: binned / ROI mean ratios skip it (as the live
+    plot does) and count it per point."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = directory.name
+
+    def test_roi_mean_skips_the_pixel_and_equals_the_live_plot(self):
+        path, _, _, live = run_worker(
+            self.directory, config_for(mode="roi_mean"), camera_class=ZeroReferencePixelCamera)
+        loaded = ImageCube.load(path)
+        ratio = per_point(loaded.extra_datasets["ratio"])
+        self.assertTrue(np.all(np.isfinite(ratio)))
+        self.assertEqual(loaded.metadata["ratio_pixels_skipped"], [1] * POINTS)
+        np.testing.assert_allclose(ratio, [signal for _, signal, _ in live], rtol=1e-12)
+        self.assertIn("ratio_pixels_skipped", loaded.metadata["field_value_definitions"])
+
+    def test_multi_scan_average_sums_the_skips(self):
+        path, _, _, _ = run_worker(
+            self.directory, config_for(mode="roi_mean", scans=2, alternate=True),
+            camera_class=ZeroReferencePixelCamera)
+        loaded = ImageCube.load(path)
+        self.assertTrue(np.all(np.isfinite(loaded.extra_datasets["ratio"])))
+        self.assertEqual(loaded.metadata["ratio_pixels_skipped"], [2] * POINTS)
+
+    def test_binned_skips_the_pixel_in_its_bin(self):
+        path, _, _, _ = run_worker(
+            self.directory, config_for(mode="binned", factor=4),
+            camera_class=ZeroReferencePixelCamera)
+        loaded = ImageCube.load(path)
+        self.assertTrue(np.all(np.isfinite(loaded.extra_datasets["ratio"])))
+        self.assertEqual(loaded.metadata["ratio_pixels_skipped"], [1] * POINTS)
+
+    def test_full_mode_keeps_the_nan_pixel(self):
+        path, _, _, live = run_worker(
+            self.directory, config_for(mode="full"), camera_class=ZeroReferencePixelCamera)
+        loaded = ImageCube.load(path)
+        ratio = saved_image_data.load_ratio(loaded)
+        self.assertTrue(np.all(np.isnan(ratio[:, 0, 0])))
+        self.assertNotIn("ratio_pixels_skipped", loaded.metadata)
+        # Readers average over finite pixels, like the live plot.
+        _, curve = ratio_curve(loaded)
+        np.testing.assert_allclose(curve, [signal for _, signal, _ in live], rtol=1e-6)
+
+    def test_reduce_ratio_plane(self):
+        ratio = np.arange(16, dtype=np.float64).reshape(4, 4) + 1.0
+        ratio[0, 0] = np.nan
+        ratio[3, 3] = np.inf
+        plane, skipped = saved_image_data.reduce_ratio_plane(ratio, "roi_mean")
+        finite = ratio[np.isfinite(ratio)]
+        self.assertEqual(skipped, 2)
+        self.assertAlmostEqual(plane[0, 0], finite.mean())
+        plane, skipped = saved_image_data.reduce_ratio_plane(ratio, "binned", 2)
+        self.assertEqual(skipped, 2)
+        self.assertAlmostEqual(plane[0, 0], np.mean([2.0, 5.0, 6.0]))
+        self.assertAlmostEqual(plane[1, 1], np.mean([11.0, 12.0, 15.0]))
+        all_bad = np.full((2, 2), np.nan)
+        plane, skipped = saved_image_data.reduce_ratio_plane(all_bad, "roi_mean")
+        self.assertTrue(np.isnan(plane[0, 0]))
+        self.assertEqual(skipped, 4)
+        same, skipped = saved_image_data.reduce_ratio_plane(ratio, "full")
+        self.assertIs(same, ratio)
+        self.assertEqual(skipped, 0)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ from experiments.zero_field_experiment import (  # noqa: E402
     unit_direction,
 )
 from framework.image_cube import ImageCube  # noqa: E402
+from framework import saved_image_data  # noqa: E402
 from gui import zero_field_queue as queue_model  # noqa: E402
 from gui.widgets.zero_field_widget import ZeroFieldWidget  # noqa: E402
 from gui.zero_field_window import ZeroFieldWindow, field_range_problem  # noqa: E402
@@ -270,7 +271,7 @@ class VectorReferenceTests(unittest.TestCase):
         np.testing.assert_allclose(
             cube.metadata["reference_model_field_vector_mT"], [reference] * 5, atol=1e-15
         )
-        self.assertEqual(cube.extra_datasets["ratio"].shape, cube.data.shape)
+        self.assertEqual(saved_image_data.load_ratio(cube).shape, cube.data.shape)
         self.assertIn(
             "reference_field_gauss * field_direction",
             cube.metadata["field_value_definitions"]["reference"],

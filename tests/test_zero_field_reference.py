@@ -25,6 +25,7 @@ _APP = QApplication.instance() or QApplication(sys.argv[:1])
 
 from experiments.zero_field_experiment import ZeroFieldExperiment  # noqa: E402
 from framework.image_cube import ImageCube  # noqa: E402
+from framework.saved_image_data import load_ratio  # noqa: E402
 from gui.widgets.zero_field_widget import ZeroFieldWidget  # noqa: E402
 from gui.zero_field_window import ZeroFieldWindow  # noqa: E402
 from gui.zero_field_worker import ZeroFieldWorker, mean_ratio  # noqa: E402
@@ -213,7 +214,8 @@ class DriftRemovalTests(unittest.TestCase):
         camera = MultiplicativeDriftCamera(magnet, total_frames=2 * points)
         expected = 1.0 - camera.dip(fields)  # reference is far off the dip
 
-        ratio = cube.extra_datasets["ratio"].mean(axis=(1, 2))
+        # Not stored in a full-mode sweep: recomputed from data / reference.
+        ratio = load_ratio(cube).mean(axis=(1, 2))
         # What survives is one frame's drift between the two halves of a
         # point (~0.02-0.03%, small next to the 0.3% dip), with a sign that
         # flips every point because the order alternates S,R / R,S...
@@ -228,7 +230,8 @@ class DriftRemovalTests(unittest.TestCase):
         normalised = data / data[0] * expected[0]
         self.assertGreater(np.max(np.abs(normalised - expected)), 5e-3)
 
-        self.assertEqual(cube.extra_datasets["ratio"].dtype, np.float64)
+        self.assertNotIn("ratio", cube.extra_datasets)
+        self.assertEqual(load_ratio(cube).dtype, np.float64)
         self.assertEqual(cube.extra_datasets["reference"].shape, cube.data.shape)
 
     def test_zero_reference_pixel_becomes_nan_and_is_logged(self):
@@ -236,7 +239,7 @@ class DriftRemovalTests(unittest.TestCase):
         camera = MultiplicativeDriftCamera(magnet, total_frames=6, zero_reference=True)
         with self.assertLogs("experiments.zero_field_experiment", logging.WARNING) as logs:
             cube = make_experiment(magnet, camera, points=3).run()
-        ratio = cube.extra_datasets["ratio"]
+        ratio = load_ratio(cube)
         self.assertTrue(np.all(np.isnan(ratio[:, 0, 0])))
         self.assertTrue(np.all(np.isfinite(ratio[:, 1:, :])))
         self.assertTrue(any("3 ratio pixel(s) set to NaN" in line for line in logs.output))
@@ -362,10 +365,13 @@ class AverageFileTests(unittest.TestCase):
             })
             for name in extras:
                 self.assertEqual(extras[name].shape, loaded.data.shape, name)
-                np.testing.assert_allclose(extras[name], cube.extra_datasets[name])
+                # float32 in the file, float64 in memory.
+                self.assertEqual(extras[name].dtype, np.float32, name)
+                np.testing.assert_allclose(extras[name], cube.extra_datasets[name], rtol=1e-6)
             np.testing.assert_allclose(
                 extras["ratio"],
                 0.5 * (extras["ratio_forward_average"] + extras["ratio_reverse_average"]),
+                rtol=1e-6,
             )
 
             raw_1 = ImageCube.load(Path(directory) / "zero_field_test_scan_001.h5")
@@ -373,15 +379,16 @@ class AverageFileTests(unittest.TestCase):
             # Raw files: acquisition order, with their own reference / ratio.
             self.assertEqual(raw_2.metadata["sweep_direction"], "reverse")
             np.testing.assert_allclose(
-                extras["ratio_reverse_average"], raw_2.extra_datasets["ratio"][::-1]
+                extras["ratio_reverse_average"], load_ratio(raw_2)[::-1], rtol=1e-6
             )
             np.testing.assert_allclose(
-                extras["ratio_forward_average"], raw_1.extra_datasets["ratio"]
+                extras["ratio_forward_average"], load_ratio(raw_1), rtol=1e-6
             )
             np.testing.assert_allclose(
                 extras["reference"],
-                0.5 * (raw_1.extra_datasets["reference"]
+                0.5 * (raw_1.extra_datasets["reference"].astype(np.float64)
                        + raw_2.extra_datasets["reference"][::-1]),
+                rtol=1e-6,
             )
             # Field-aligned ratio still shows the dip at 0 G (middle point).
             ratio = extras["ratio"].mean(axis=(1, 2))
@@ -431,7 +438,7 @@ class AverageFileTests(unittest.TestCase):
             )
         self.assertTrue(np.all(signals < 1.01) and np.all(signals > 0.99))
         np.testing.assert_allclose(
-            signals, [mean_ratio(plane) for plane in cube.extra_datasets["ratio"]]
+            signals, [mean_ratio(plane) for plane in load_ratio(cube)]
         )
         np.testing.assert_allclose(fields, np.linspace(FIELD_START, FIELD_STOP, 5))
         # The window's completed-scan curve uses the same values.
@@ -457,8 +464,12 @@ class StreamingTests(unittest.TestCase):
             cube = self._experiment(path).run()
             loaded = ImageCube.load(path)
             self.assertTrue(loaded.metadata["scan_complete"])
-            for name in ("reference", "ratio"):
-                np.testing.assert_allclose(loaded.extra_datasets[name], cube.extra_datasets[name])
+            # A full-mode sweep stores no ratio; it is recomputed.
+            self.assertNotIn("ratio", loaded.extra_datasets)
+            self.assertIn("ratio", loaded.metadata["omitted_datasets"])
+            np.testing.assert_allclose(
+                loaded.extra_datasets["reference"], cube.extra_datasets["reference"], rtol=1e-6)
+            np.testing.assert_allclose(load_ratio(loaded), load_ratio(cube), rtol=1e-6)
             self.assertEqual(len(loaded.metadata["reference_order"]), 5)
 
     def test_crash_keeps_reference_and_ratio_for_completed_points(self):
@@ -476,7 +487,8 @@ class StreamingTests(unittest.TestCase):
             self.assertFalse(loaded.metadata["scan_complete"])
             self.assertEqual(loaded.data.shape[0], 2)
             self.assertEqual(loaded.extra_datasets["reference"].shape, loaded.data.shape)
-            self.assertEqual(loaded.extra_datasets["ratio"].shape, loaded.data.shape)
+            # Omitted from the start, so even a crashed file can rebuild it.
+            self.assertEqual(load_ratio(loaded).shape, loaded.data.shape)
 
     def test_stop_truncates_reference_lists_and_planes(self):
         holder = {}
@@ -492,7 +504,7 @@ class StreamingTests(unittest.TestCase):
         )
         holder["experiment"] = experiment
         cube = experiment.run()
-        self.assertEqual(cube.extra_datasets["ratio"].shape[0], 2)
+        self.assertEqual(load_ratio(cube).shape[0], 2)
         for key in ("reference_order", "reference_point_time_s",
                     "reference_relay_flip_occurred", "reference_model_polarity"):
             self.assertEqual(len(cube.metadata[key]), 2, key)

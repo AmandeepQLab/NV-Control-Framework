@@ -710,7 +710,7 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
     def _curve_from_cube(self, image_cube):
         """Per-point curve of a cube: mean fluorescence, or with the
         reference on, the mean signal/reference ratio."""
-        if self._reference_enabled and "ratio" in image_cube.extra_datasets:
+        if self._reference_enabled and saved_image_data.load_ratio(image_cube) is not None:
             return ratio_curve(image_cube)
         return mean_fluorescence_vs_field(image_cube)
 
