@@ -2,6 +2,7 @@
 
 Covers MagnetControlWindow's lock/override/post-experiment behaviour,
 MainWindow's experiment bookkeeping, and ZeroFieldWorker.field_updated.
+How the window follows the coil state: tests/test_magnet_state_display.py.
 No pyqtgraph windows are constructed here. That was originally because
 more than two ZeroFieldWindows per process segfaulted at shutdown; since the
 2026-11-22 teardown fix (gui/pyqtgraph_teardown.py) that limit no longer
@@ -54,13 +55,13 @@ class MagnetWindowLockTests(unittest.TestCase):
         self.magnet = _make_magnet()
         window.hardware = {"magnet": self.magnet}
         window.magnet = self.magnet
+        window.magnet_state.attach(self.magnet)
         self.magnet.enable()
         # Reset lock state directly, so a previous test's experiment is left
         # without firing a post-experiment action.
         window._experiment_name = None
         window._magnet_is_swept = False
         window._override_active = False
-        window._live_vector_mT = None
         window._set_override_checked(False)
         window.override_check.setVisible(False)
         window.lock_label.setText("")
@@ -181,23 +182,23 @@ class MagnetWindowLockTests(unittest.TestCase):
         w.on_experiment_started("Zero Field", True)
         self.assertTrue(w.post_experiment_combo.isEnabled())
 
-    def test_live_field_display_only_during_experiment(self):
+    def test_live_field_display_follows_the_magnet(self):
         w = self.window
-        w.update_field_display(0.5, 0.0, 0.0)  # idle: ignored
-        self.assertNotEqual(w.bx_label.text(), "5.000 G")
-
         w.on_experiment_started("Zero Field", True)
-        w.update_field_display(0.5, -0.1, 0.2)
+        self.assertEqual(w.vector_box.title(),
+                         f"{MagnetControlWindow._VECTOR_BOX_TITLE} (live: Zero Field)")
+        # What the experiment commands reaches the display through the
+        # magnet's own state-change notification.
+        self.magnet.set_vector(bx=0.5, by=-0.1, bz=0.2)
         self.assertEqual(
             (w.bx_label.text(), w.by_label.text(), w.bz_label.text()),
             ("5.000 G", "-1.000 G", "2.000 G"),
         )
-        w.refresh()  # refresh keeps the live vector while running
+        w.refresh()  # refresh shows the same, the magnet's own state
         self.assertEqual(w.bx_label.text(), "5.000 G")
 
         with patch.object(self.magnet, "set_vector"):
             w.on_experiment_finished()
-        self.assertIsNone(w._live_vector_mT)
         self.assertEqual(w.vector_box.title(), MagnetControlWindow._VECTOR_BOX_TITLE)
 
 
@@ -261,16 +262,6 @@ class MainWindowExperimentBookkeepingTests(unittest.TestCase):
     def test_unknown_finish_is_ignored(self):
         self.main._experiment_window_finished(object())
         self.assertEqual(self.finished, [])
-
-    def test_field_relay_reaches_magnet_window(self):
-        received = []
-        self.main.magnet_window = SimpleNamespace(
-            update_field_display=lambda *v: received.append(v)
-        )
-        self.main._relay_zero_field_vector(0.1, 0.2, 0.3)
-        self.assertEqual(received, [(0.1, 0.2, 0.3)])
-        self.main.magnet_window = None
-        self.main._relay_zero_field_vector(0.1, 0.2, 0.3)  # no window: no error
 
 
 class ZeroFieldWorkerFieldUpdatedTests(unittest.TestCase):

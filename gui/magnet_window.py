@@ -18,6 +18,7 @@ from gui.close_confirmation import (
     ConfirmCloseMixin,
     describe_magnet,
 )
+from gui.magnet_state import MagnetStateNotifier, coil_state
 from gui.post_experiment_action import (
     POST_EXPERIMENT_CHOICES,
     POST_EXPERIMENT_ELECTRICAL_OFF,
@@ -115,7 +116,7 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
     # INITIALIZATION
     # =====================================================
 
-    def __init__(self, hardware, post_experiment_action=None):
+    def __init__(self, hardware, post_experiment_action=None, magnet_state=None):
 
         super().__init__()
 
@@ -132,6 +133,14 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
             post_experiment_action = PostExperimentMagnetAction(self.magnet, parent=self)
         self.post_experiment_action = post_experiment_action
 
+        # The coil state comes only from the magnet itself, through its
+        # state-change notifier (gui/magnet_state.py): every change, by
+        # whoever made it, redraws this window. MainWindow passes its
+        # app-wide notifier; built standalone, the window makes its own.
+        if magnet_state is None:
+            magnet_state = MagnetStateNotifier(self.magnet, parent=self)
+        self.magnet_state = magnet_state
+
         self.setWindowTitle("Magnet Control")
         self.resize(650, 500)
 
@@ -141,9 +150,6 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
         self._experiment_name = None
         self._magnet_is_swept = False
         self._override_active = False
-        # Commanded (x, y, z) mT from a running Zero Field scan, shown in the
-        # vector display instead of magnet.get_vector() while it runs.
-        self._live_vector_mT = None
 
         self.build_ui()
         self.connect_signals()
@@ -307,8 +313,9 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
         self.vector_box, vector_layout = style.card(self._VECTOR_BOX_TITLE)
         self.vector_box.setToolTip(
             "Model field on every axis (calibration values, not measured) "
-            "and each coil's relay polarity. During a Zero Field scan: the "
-            "scan's commanded vector, live."
+            "and each coil's relay polarity. Updated whenever the coils are "
+            "commanded, by this window or anything else (ODMR, Zero Field, "
+            "the after-experiment action), also live during an experiment."
         )
         layout.addWidget(self.vector_box)
 
@@ -455,6 +462,8 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
         )
         self.post_experiment_action.applied.connect(self.status_label.setText)
 
+        self.magnet_state.changed.connect(self._show_coil_state)
+
     # =====================================================
     # MAGNET POWER
     # =====================================================
@@ -495,9 +504,12 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
     # UPDATE POWER BUTTON
     # =====================================================
 
-    def update_power_button(self):
+    def update_power_button(self, enabled=None):
 
-        if self.magnet.is_enabled():
+        if enabled is None:
+            enabled = self.magnet.is_enabled()
+
+        if enabled:
 
             self.power_button.setText("Magnet ON: Turn OFF (de-energize)")
 
@@ -513,7 +525,7 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
                 f"background-color: {style.MAGNET_OFF_BACKGROUND};"
             )
 
-        self._apply_command_lock()
+        self._apply_command_lock(enabled)
 
     # =====================================================
     # EXPERIMENT LOCK
@@ -525,13 +537,15 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
     def _commands_allowed(self):
         return self._experiment_name is None or self._override_active
 
-    def _apply_command_lock(self):
+    def _apply_command_lock(self, enabled=None):
         """Enable command controls per lock state; readouts stay enabled."""
+        if enabled is None:
+            enabled = self.magnet.is_enabled()
         allowed = self._commands_allowed()
         self.power_button.setEnabled(allowed)
         self.apply_button.setEnabled(allowed)
         # Magnetic Zero additionally requires powered coils, as before.
-        self.zero_button.setEnabled(allowed and self.magnet.is_enabled())
+        self.zero_button.setEnabled(allowed and enabled)
 
     def _set_override_checked(self, checked):
         """Change the checkbox without re-entering _on_override_toggled."""
@@ -554,7 +568,10 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
         self.override_check.setVisible(True)
         self.lock_label.setText(f"Magnet locked — {experiment_name} running")
         self.lock_label.setVisible(True)
-        self._apply_command_lock()
+        self.vector_box.setTitle(
+            f"{self._VECTOR_BOX_TITLE} (live: {experiment_name})"
+        )
+        self.update_display()
 
     def on_experiment_finished(self):
         """Unlock unconditionally, then apply the post-experiment action."""
@@ -567,7 +584,6 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
         self._magnet_is_swept = False
         self.lock_label.setText("")
         self.lock_label.setVisible(False)
-        self._live_vector_mT = None
         self.vector_box.setTitle(self._VECTOR_BOX_TITLE)
         self._apply_command_lock()
         self._run_post_experiment_action()
@@ -645,22 +661,6 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
         return CloseConfirmation(
             "Close Magnet Control", "Close the Magnet Control window?", facts)
 
-    def update_field_display(self, x_mT, y_mT, z_mT):
-        """Show a running Zero Field scan's commanded vector, read-only.
-
-        Ignored when no experiment is running, so the display keeps its
-        normal behaviour outside a scan.
-        """
-        if self._experiment_name is None:
-            return
-        self._live_vector_mT = {"x": x_mT, "y": y_mT, "z": z_mT}
-        self.vector_box.setTitle(
-            f"Commanded Magnet Vector (live: {self._experiment_name})"
-        )
-        self.bx_label.setText(self.field_text(x_mT))
-        self.by_label.setText(self.field_text(y_mT))
-        self.bz_label.setText(self.field_text(z_mT))
-
     @staticmethod
     def polarity_text(polarity):
         if polarity == POSITIVE:
@@ -701,12 +701,6 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
 
         self.cfg_axis_label.setText(axis.name)
 
-        self.current_field_label.setText(self.field_text(axis.get_field()))
-        current = axis.get_current()
-        self.current_current_label.setText(
-            "Unknown A" if current is None else f"{current:.4f} A"
-        )
-        
         self.cfg_ratio_label.setText(
             f"{axis.get_ratio() * _MT_TO_GAUSS:.3f} G/A"
         )
@@ -731,25 +725,7 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
             axis.get_supply_range()
         )
 
-        vector = (
-            self._live_vector_mT
-            if self._live_vector_mT is not None
-            else self.magnet.get_vector()
-        )
-
-        self.bx_label.setText(self.field_text(vector['x']))
-
-        self.by_label.setText(self.field_text(vector['y']))
-
-        self.bz_label.setText(self.field_text(vector['z']))
-
-        self.direction_label.setText(self.polarity_text(axis.get_polarity()))
-        for name, polarity in self.magnet.get_polarities().items():
-            self.polarity_labels[name].setText(
-                f"{name.upper()} coil polarity: {self.polarity_text(polarity)}"
-            )
-
-        self.update_power_button()
+        self._show_coil_state(coil_state(self.magnet))
 
 
         self.config_file_label.setText(
@@ -775,6 +751,31 @@ class MagnetControlWindow(ConfirmCloseMixin, QMainWindow):
             )
 
         )
+    # =====================================================
+    # SHOW COIL STATE
+    # =====================================================
+
+    def _show_coil_state(self, state):
+        """Show a coil_state() snapshot: the selected axis, the model vector,
+        every relay polarity and the power button. Called by update_display()
+        and on every MagnetStateNotifier.changed, whoever changed the coils."""
+        axes = state["axes"]
+        selected = axes[self.axis_combo.currentText().lower()]
+        self.current_field_label.setText(self.field_text(selected["field_mT"]))
+        current = selected["current_A"]
+        self.current_current_label.setText(
+            "Unknown A" if current is None else f"{current:.4f} A"
+        )
+        self.direction_label.setText(self.polarity_text(selected["polarity"]))
+        for name, label in (("x", self.bx_label), ("y", self.by_label),
+                            ("z", self.bz_label)):
+            label.setText(self.field_text(axes[name]["field_mT"]))
+            polarity = self.polarity_text(axes[name]["polarity"])
+            self.polarity_labels[name].setText(
+                f"{name.upper()} coil polarity: {polarity}"
+            )
+        self.update_power_button(state["enabled"])
+
     # ===================================================
     # APPLY FIELD
     # =====================================================

@@ -1,11 +1,38 @@
 """Helmholtz vector control with independent calibrated X/Y/Z polarity relays."""
+import functools
 import logging
+import threading
 import time
 
 # Re-export the established enum/constants for existing callers.
-from .magnet_axis import MagnetAxis, MagnetDirection, POSITIVE, NEGATIVE
+from .magnet_axis import (
+    MagnetAxis,
+    MagnetDirection,
+    POSITIVE,
+    NEGATIVE,
+    call_state_listener,
+)
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _one_state_change(method):
+    """Report a Magnet command as one state change, after it has finished.
+
+    The axes' own notifications during the command are gathered into this
+    one (per thread), so a set_vector() notifies once, not once per axis.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        scope = self._change_scope
+        scope.depth = getattr(scope, "depth", 0) + 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            scope.depth -= 1
+            if scope.depth == 0:
+                self._notify_state_listeners()
+    return wrapper
 
 
 class Magnet:
@@ -50,6 +77,42 @@ class Magnet:
         self.enabled = False
         self._timing_enabled = False
         self._timing_log = []
+        # State-change listeners: see add_state_listener().
+        self._state_listeners = []
+        self._change_scope = threading.local()
+        for axis in self.axes:
+            axis.state_listener = self._axis_state_changed
+
+    # ---- State-change notification ---------------------------------------
+    # This object's cached state (per axis: model field, commanded current,
+    # relay polarity; enabled) is the one record of what the coils were
+    # commanded to. Whoever changes it -- an experiment, the Magnet window,
+    # the post-experiment action, shutdown -- listeners hear about it here.
+    # Notification is bookkeeping after a command has finished: it sends
+    # nothing and adds no delay between device commands.
+
+    def add_state_listener(self, listener):
+        """Call listener() (no arguments) after every change of the coil
+        state, from the thread that made it. Read the state with
+        get_vector()/get_polarities()/is_enabled() (cached, no I/O)."""
+        if listener not in self._state_listeners:
+            self._state_listeners.append(listener)
+
+    def remove_state_listener(self, listener):
+        try:
+            self._state_listeners.remove(listener)
+        except ValueError:
+            pass
+
+    def _notify_state_listeners(self):
+        for listener in list(self._state_listeners):
+            call_state_listener(listener, "Magnet")
+
+    def _axis_state_changed(self):
+        # A direct axis command (e.g. MagnetAxis.set_field() from the Magnet
+        # window) notifies at once; inside a Magnet command it is gathered.
+        if getattr(self._change_scope, "depth", 0) == 0:
+            self._notify_state_listeners()
 
     @property
     def axes(self):
@@ -65,6 +128,7 @@ class Magnet:
         log, self._timing_log = self._timing_log, []
         return log
 
+    @_one_state_change
     def electrical_zero(self):
         """Set all coil currents to zero, retaining outputs and relay states.
 
@@ -79,6 +143,7 @@ class Magnet:
         """Backward-compatible electrical zero; does not apply B=0 compensation."""
         self.electrical_zero()
 
+    @_one_state_change
     def set_vector(self, bx=0.0, by=0.0, bz=0.0):
         """Command signed total fields in mT independently on all three axes.
 
@@ -129,6 +194,7 @@ class Magnet:
         """Per-axis coil polarity; None denotes unsynchronized state."""
         return {axis.name.lower(): axis.get_polarity() for axis in self.axes}
 
+    @_one_state_change
     def enable(self):
         try:
             self._initialize_relays()
@@ -176,6 +242,7 @@ class Magnet:
             axis.direction = POSITIVE
             axis.invalidate_cache()
 
+    @_one_state_change
     def disable(self):
         # Do not reset relays: even shutdown relay motion requires local
         # discharge/settle ordering. Zero/off alone de-energizes every coil.

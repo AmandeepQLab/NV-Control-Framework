@@ -138,6 +138,7 @@ ALLOWED_FILES = frozenset(
         "test_zero_field_window_save_toggle.py",
         "test_zero_field_queue_dock.py",
         "test_gui_robustness.py",
+        "test_magnet_state_display.py",
         "test_close_confirmation.py",
         "test_microwave_state.py",
         "test_logging_setup.py",

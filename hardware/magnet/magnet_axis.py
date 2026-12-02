@@ -5,8 +5,12 @@ Each relay branch has its own measured zero-current offset and positive
 current ratio. The relay selects the branch; current remains non-negative.
 """
 from enum import Enum
+import functools
+import logging
 import math
 import time
+
+LOGGER = logging.getLogger(__name__)
 
 
 class MagnetDirection(Enum):
@@ -18,6 +22,31 @@ POSITIVE = MagnetDirection.POSITIVE
 NEGATIVE = MagnetDirection.NEGATIVE
 FIELD_ZERO_TOLERANCE_MT = 1e-9
 CURRENT_TOLERANCE_A = 1e-9
+
+
+def call_state_listener(listener, owner):
+    """Call a state-change listener; a failing listener never reaches the
+    hardware code path (it is logged, the command carries on as before)."""
+    try:
+        listener()
+    except Exception:
+        LOGGER.warning("%s: magnet state listener failed", owner, exc_info=True)
+
+
+def notifies_state_change(method):
+    """Notify the owner's listener when the method returns or raises.
+
+    Pure bookkeeping after the method has finished: it sends nothing to a
+    device and adds no delay between commands. On an exception the cached
+    state may have been invalidated (Unknown), which is a change too.
+    """
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._state_changed()
+    return wrapper
 
 
 class MagnetAxis:
@@ -71,6 +100,14 @@ class MagnetAxis:
         self._last_confirmed_polarity = None
         self._timing_enabled = False
         self._timing_log = []
+        # Called (no arguments) after every change of this axis's cached
+        # state; Magnet sets it to gather its axes' changes (see
+        # Magnet.add_state_listener()). None: nobody listens.
+        self.state_listener = None
+
+    def _state_changed(self):
+        if self.state_listener is not None:
+            call_state_listener(self.state_listener, self.name)
 
     @staticmethod
     def _delay(value):
@@ -229,6 +266,7 @@ class MagnetAxis:
             self._last_confirmed_current = current
             self._last_confirmed_polarity = direction
 
+    @notifies_state_change
     def set_field(self, field_mT, keep_output_enabled=False):
         """Program a signed total field in mT, choosing this axis's relay.
 
@@ -287,6 +325,7 @@ class MagnetAxis:
         self._last_confirmed_current = None
         self._last_confirmed_polarity = None
 
+    @notifies_state_change
     def enable(self):
         if self.flip_available and self.direction is None:
             if self.requires_coordinated_initialization:
@@ -302,6 +341,7 @@ class MagnetAxis:
             self._output(True)
         self.invalidate_cache()
 
+    @notifies_state_change
     def electrical_zero(self, disable_output=False):
         """De-energize the coil; its model field is B0, not magnetic zero."""
         try:

@@ -70,7 +70,8 @@ class ZeroFieldWorker(QObject):
     error_signal = pyqtSignal(str)
     # Full commanded 3-axis vector (x_mT, y_mT, z_mT) for each stored point:
     # the swept axis's requested value plus the non-swept axes' resolved
-    # values. Commanded targets, not measurements.
+    # values. Commanded targets, not measurements. (The Magnet window does
+    # not use it: it shows the magnet's own state, gui/magnet_state.py.)
     field_updated = pyqtSignal(float, float, float)
 
     def __init__(

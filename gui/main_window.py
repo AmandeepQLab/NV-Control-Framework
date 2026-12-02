@@ -40,6 +40,7 @@ from gui.widgets.count_statistics_panel import CountStatisticsPanel
 from gui.widgets.collapsible_section import CollapsibleSection
 from gui.widgets.image_normalization_section import ImageNormalizationSection
 from gui.post_experiment_action import PostExperimentMagnetAction
+from gui.magnet_state import MagnetStateNotifier
 from gui.close_confirmation import (
     CloseConfirmation,
     ConfirmCloseMixin,
@@ -148,6 +149,14 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             self.hardware.get("magnet"), parent=self
         )
         self.experiment_finished.connect(self._apply_post_experiment_action)
+
+        # The coil state as a Qt signal, one per app: the magnet notifies it
+        # after every change, whoever made it (Magnet window, ODMR, Zero
+        # Field, post-experiment action, shutdown). The Magnet window only
+        # listens to this; no experiment talks to that window.
+        self.magnet_state = MagnetStateNotifier(
+            self.hardware.get("magnet"), parent=self
+        )
 
         # =====================================================
         # STATE VARIABLES
@@ -479,6 +488,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         self.magnet_window = MagnetControlWindow(
             self.hardware,
             post_experiment_action=getattr(self, "post_experiment_action", None),
+            magnet_state=getattr(self, "magnet_state", None),
         )
 
         self.experiment_started.connect(self.magnet_window.on_experiment_started)
@@ -552,10 +562,6 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         except RuntimeError:  # the C++ window is gone
             return False
         return True
-
-    def _relay_zero_field_vector(self, x_mT, y_mT, z_mT):
-        if self.magnet_window is not None:
-            self.magnet_window.update_field_display(x_mT, y_mT, z_mT)
 
     # =========================================================
     # WORKER REGISTRY + CLOSE SAFETY
@@ -1187,7 +1193,6 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         window.run_finished.connect(
             lambda: self._experiment_window_finished(window)
         )
-        window.field_updated.connect(self._relay_zero_field_vector)
 
         self.zero_field_window.show()
     # =========================================================
@@ -1363,6 +1368,12 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             self.hw_manager.shutdown()
         except Exception:
             pass
+
+        # Nothing shows the coil state any more: stop listening, so a later
+        # hardware release (main()'s finally) has no listener left.
+        magnet_state = getattr(self, "magnet_state", None)
+        if magnet_state is not None:
+            magnet_state.detach()
 
         # Worker threads have stopped (or the close was forced) and the
         # experiment windows are closed: no display will update again, so

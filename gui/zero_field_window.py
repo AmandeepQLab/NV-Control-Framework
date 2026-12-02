@@ -148,7 +148,9 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
     # path (completion, stop, error).
     run_started = pyqtSignal()
     run_finished = pyqtSignal()
-    # Relayed from ZeroFieldWorker.field_updated: (x_mT, y_mT, z_mT).
+    # Relayed from ZeroFieldWorker.field_updated: (x_mT, y_mT, z_mT), the
+    # commanded targets. Not used for the Magnet window, which shows the
+    # magnet's own state (gui/magnet_state.py).
     field_updated = pyqtSignal(float, float, float)
 
     def __init__(
