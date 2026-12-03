@@ -1,0 +1,468 @@
+"""Heliotis heliCam C4 lock-in camera over GenICam/GenTL (Harvesters).
+
+Every GenICam access of the app is in this class. It follows Heliotis's
+c4DemodSimple.py / c4DemodAdvanced.ipynb (C4Utility 1.11.0) and what was
+found commissioning SN 145066 on setup-2 (2026-12-03):
+
+- Only the Heliotis producer diaphus.cti is loaded (config ctiFile, else
+  DIAPHUS_GENTL64_FILE), never every producer on GENICAM_GENTL64_PATH
+  (which also lists the Andor's BitFlow grabber).
+- Native frame 512 x 542 (Width x Height): arrays [frame, 542, 512].
+- I and Q are Mono16 components converted with "% 2**15 // 4" to 10 bit.
+- With an External reference, LockInActualReferenceFrequency and FrameRate
+  return target x (1 + deviation), NOT measured values: they can't confirm
+  that a reference is present. They are reported as upper limits. Without a
+  reference the camera waits and fetch() times out.
+- Only one client may own the camera (close heliViewer first).
+
+Thread rule: every public method takes the driver's lock, so calls from the
+GUI thread and a burst worker never interleave on the node map.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import threading
+import time
+
+import numpy as np
+
+from hardware.lockin_camera.burst import LockInBurst, to_10bit
+from hardware.lockin_camera.settings import (
+    LedSettings,
+    LockInCameraError,
+    LockInSettings,
+    LockInTimeout,
+    no_reference_message,
+    validate,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+CTI_ENV = "DIAPHUS_GENTL64_FILE"
+# Frames without information are discarded only for firmware <= 1.9.2
+# (Heliotis examples); ours is 1.11.0.
+_DISCARD_FIRMWARE = (1, 9, 2)
+
+# How read-back values are to be read (also written into metadata).
+EXACT = "exact (configured)"
+UPPER_LIMIT = ("upper limit, not measured: target x (1 + deviation) "
+               "with an External reference")
+
+
+def _version_tuple(text):
+    parts = []
+    for piece in str(text).split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def discard_frames_for(firmware):
+    try:
+        return 0 if _version_tuple(firmware) > _DISCARD_FIRMWARE else 2
+    except Exception:
+        return 0
+
+
+def _is_timeout(error):
+    return "timeout" in type(error).__name__.lower()
+
+
+def _default_harvester():
+    from harvesters.core import Harvester  # lazy: tests and --sim don't need it
+
+    return Harvester()
+
+
+class HeliCamC4:
+    """The real camera. See hardware/lockin_camera/sim_lockin_camera.py for
+    the simulator with the same methods."""
+
+    def __init__(self, serial_number=None, cti_file=None, ip_address=None,
+                 harvester_factory=None, defaults=None):
+        self.serial_number = None if serial_number is None else str(serial_number)
+        self.cti_file = cti_file
+        self.ip_address = ip_address
+        self._harvester_factory = harvester_factory or _default_harvester
+        self.defaults = LockInSettings.from_config(defaults)
+        self._lock = threading.RLock()
+        self._harvester = None
+        self._camera = None
+        self._acquiring = False
+        self.identity = {}
+        self.settings = None          # the last LockInSettings written
+        self.read_back = {}
+        self.close_problems = []
+        self.closed = False
+
+    # ---------------------------------------------------------------
+    # connection
+    # ---------------------------------------------------------------
+
+    @property
+    def connected(self):
+        return self._camera is not None
+
+    def _node_map(self):
+        if self._camera is None:
+            raise LockInCameraError("Lock-in camera is not connected")
+        return self._camera.remote_device.node_map
+
+    def _resolve_cti(self):
+        path = self.cti_file or os.environ.get(CTI_ENV)
+        if not path:
+            raise LockInCameraError(
+                f"No GenTL producer: set lockInCamera.ctiFile or {CTI_ENV} "
+                "(the C4Utility installer sets it)")
+        if not os.path.isfile(path):
+            raise LockInCameraError(f"GenTL producer not found: {path}")
+        return path
+
+    def connect(self):
+        with self._lock:
+            if self._camera is not None:
+                return
+            cti = self._resolve_cti()
+            harvester = self._harvester_factory()
+            self._harvester = harvester
+            try:
+                harvester.add_file(cti)          # ONLY diaphus.cti
+                harvester.update()
+                index = self._select_device(list(harvester.device_info_list))
+                try:
+                    self._camera = harvester.create(index)
+                except Exception as error:
+                    raise LockInCameraError(
+                        "Lock-in camera found but could not be opened: close "
+                        "heliViewer (only one client may own the camera); if "
+                        f"TCP error 10061 persists, power-cycle it. ({error!r})"
+                    ) from error
+                self._read_identity()
+                nm = self._node_map()
+                nm.DeviceOperationMode.value = "LockInCam"
+                nm.Scan3dExtractionMethod.value = "rawIQ"
+                # A previous client (heliViewer) may have left the LED test
+                # generator running.
+                self._led_off(nm)
+            except Exception:
+                self._release_quietly()
+                raise
+            self.closed = False
+            LOGGER.debug("Connected: %s", self.identity)
+
+    def _select_device(self, infos):
+        if not infos:
+            raise LockInCameraError(
+                "No lock-in camera found via diaphus.cti (camera on? network "
+                f"adapter for {self.ip_address or 'the camera'} up? heliViewer closed?)")
+        for index, info in enumerate(infos):
+            LOGGER.debug("GenTL device [%d]: model=%s serial=%s id=%s", index,
+                         getattr(info, "model", "?"), getattr(info, "serial_number", "?"),
+                         getattr(info, "id_", "?"))
+        if self.serial_number is None:
+            return 0
+        for index, info in enumerate(infos):
+            if str(getattr(info, "serial_number", "")).strip() == self.serial_number:
+                return index
+        if len(infos) == 1:
+            LOGGER.warning("Lock-in camera serial %s not found; opening the only "
+                           "device found (serial %s)", self.serial_number,
+                           getattr(infos[0], "serial_number", "?"))
+            return 0
+        raise LockInCameraError(
+            f"Lock-in camera serial {self.serial_number} not among "
+            f"{[getattr(i, 'serial_number', '?') for i in infos]}")
+
+    def _read_identity(self):
+        nm = self._node_map()
+        ident = {}
+        for key, node in (("model", "DeviceModelName"), ("sensor", "SensorName"),
+                          ("firmware", "DeviceFirmwareVersion"),
+                          ("serial", "DeviceSerialNumber"),
+                          ("width", "Width"), ("height", "Height")):
+            try:
+                ident[key] = getattr(nm, node).value
+            except Exception as error:
+                ident[key] = None
+                LOGGER.debug("Could not read %s: %r", node, error)
+        self.identity = ident
+
+    def identity_text(self):
+        i = self.identity
+        parts = [str(i.get("model") or "heliCam C4")]
+        if i.get("sensor"):
+            parts.append(str(i["sensor"]))
+        text = " ".join(parts)
+        if i.get("serial"):
+            text += f" SN {i['serial']}"
+        if i.get("firmware"):
+            text += f", fw {i['firmware']}"
+        return text
+
+    # ---------------------------------------------------------------
+    # configuration
+    # ---------------------------------------------------------------
+
+    def configure(self, settings: LockInSettings) -> dict:
+        """Write *settings* in a fixed order, wait settle_s, read back.
+
+        Returns the read-back dict (also kept as self.read_back). Refuses
+        (ValueError) before writing anything if a setting is out of range
+        or would exceed the frame rate."""
+        validate(settings)
+        with self._lock:
+            nm = self._node_map()
+            writes = []
+
+            def put(name, value):
+                getattr(nm, name).value = value
+                writes.append((name, value))
+
+            put("TriggerSelector", "RecordingStart")
+            if settings.recording_trigger:
+                put("TriggerMode", "On")
+                put("TriggerSource", settings.recording_trigger)
+            else:
+                put("TriggerMode", "Off")
+            put("TriggerSelector", "FrameStart")
+            put("TriggerMode", "On")
+            put("TriggerSource", "Software")
+            put("DeviceOperationMode", "LockInCam")
+            put("Scan3dExtractionMethod", "rawIQ")
+            put("LockInSensitivity", float(settings.sensitivity))
+            put("LockInTargetTimeConstantNPeriods", int(settings.n_periods))
+            try:  # firmware > 1.9.2 only
+                put("LockInTargetBlankDurationNPeriods", int(settings.blank_periods))
+            except Exception as error:
+                if settings.blank_periods:
+                    raise
+                LOGGER.debug("Blank periods not writable: %r", error)
+            put("LockInCoupling", settings.coupling)
+            put("LockInExpectedFrequencyDeviation", int(settings.expected_deviation_percent))
+            # Must be set accurately even with an external reference.
+            put("LockInTargetReferenceFrequency", float(settings.reference_frequency_hz))
+            put("AcquisitionBurstFrameCount", int(settings.burst_frames))
+            put("LockInReferenceSourceType", settings.reference_source)
+            if settings.external:
+                put("LockInReferenceFrequencyScaler", "Off")
+                put("LockInReferenceSourceSignal", settings.reference_input)
+            self._apply_led(nm, settings.led)
+            LOGGER.debug("Lock-in camera configured: %s", writes)
+            self.settings = settings
+            if settings.settle_s > 0:
+                time.sleep(settings.settle_s)
+            self.read_back = self._read_back(nm, settings)
+            LOGGER.info("Lock-in camera: %s reference %g Hz, %d periods/frame, %d frames, "
+                        "sensitivity %g, %s; read back: %s", settings.reference_source,
+                        settings.reference_frequency_hz, settings.n_periods,
+                        settings.burst_frames, settings.sensitivity, settings.coupling,
+                        read_back_text(self.read_back))
+            return dict(self.read_back)
+
+    def _read_back(self, nm, settings):
+        def value(name):
+            try:
+                return getattr(nm, name).value
+            except Exception:
+                return None
+
+        kind = UPPER_LIMIT if settings.external else EXACT
+        rb = {
+            "reference_frequency_hz": value("LockInActualReferenceFrequency"),
+            "reference_frequency_kind": kind,
+            "frame_rate_hz": value("FrameRate"),
+            "frame_rate_kind": kind,
+            "n_periods": value("LockInActualTimeConstantNPeriods"),
+            "blank_periods": value("LockInActualBlankDurationNPeriods"),
+            "burst_frames": value("AcquisitionBurstFrameCount"),
+            "sensitivity": value("LockInSensitivity"),
+            "coupling": value("LockInCoupling"),
+            "reference_source": value("LockInReferenceSourceType"),
+            "reference_input": value("LockInReferenceSourceSignal") if settings.external else None,
+            "expected_deviation_percent": value("LockInExpectedFrequencyDeviation"),
+            "recording_trigger": settings.recording_trigger,
+            "temperatures_c": self._temperatures(nm),
+        }
+        if settings.external and rb["reference_frequency_hz"] is not None:
+            LOGGER.debug("External reference: LockInActualReferenceFrequency %.1f Hz "
+                         "is an upper limit (target x (1 + deviation)), not a measurement",
+                         rb["reference_frequency_hz"])
+        return rb
+
+    def _temperatures(self, nm):
+        temps = {}
+        try:
+            entries = [entry.symbolic for entry in nm.DeviceTemperatureSelector.entries]
+        except Exception:
+            entries = []
+        for name in entries:
+            try:
+                nm.DeviceTemperatureSelector.value = name
+                temps[name] = float(nm.DeviceTemperature.value)
+            except Exception as error:
+                LOGGER.debug("Temperature %s not readable: %r", name, error)
+        if not entries:
+            try:
+                temps["Device"] = float(nm.DeviceTemperature.value)
+            except Exception:
+                pass
+        return temps
+
+    def read_temperatures(self):
+        with self._lock:
+            return self._temperatures(self._node_map())
+
+    # ---------------------------------------------------------------
+    # LED test module (commissioning)
+    # ---------------------------------------------------------------
+
+    def _apply_led(self, nm, led: LedSettings):
+        if not led.enabled:
+            self._led_off(nm)
+            return
+        nm.SignalGeneratorOffset.value = float(led.offset_percent)
+        nm.SignalGeneratorAmplitude.value = float(led.amplitude_percent)
+        nm.LightControllerSelector.value = "LightController0"
+        nm.SignalGeneratorModulationMode.value = "On"
+        nm.SignalGeneratorFrequency.value = float(led.frequency_hz)
+        nm.LightControllerSource.value = "SignalGenerator"
+
+    @staticmethod
+    def _led_off(nm):
+        """LED generator off (LightControllerSource=Off). Problems are
+        logged, never raised: the features are optional per firmware."""
+        ok = True
+        for name, value in (("LightControllerSelector", "LightController0"),
+                            ("SignalGeneratorModulationMode", "Off"),
+                            ("LightControllerSource", "Off")):
+            try:
+                getattr(nm, name).value = value
+            except Exception as error:
+                ok = False
+                LOGGER.debug("LED off: %s=%s failed: %r", name, value, error)
+        return ok
+
+    def set_led(self, led: LedSettings):
+        with self._lock:
+            self._apply_led(self._node_map(), led)
+
+    def led_off(self):
+        with self._lock:
+            return self._led_off(self._node_map())
+
+    # ---------------------------------------------------------------
+    # acquisition
+    # ---------------------------------------------------------------
+
+    def acquire_burst(self, timeout_s=None) -> LockInBurst:
+        """One burst: start, software FrameStart, fetch, convert, stop.
+
+        Raises LockInTimeout if nothing arrives within *timeout_s* (default:
+        the configured fetch timeout); in External mode the message asks
+        whether the reference is present."""
+        with self._lock:
+            settings = self.settings
+            if settings is None:
+                raise LockInCameraError("Configure the lock-in camera before a burst")
+            timeout_s = float(timeout_s or settings.fetch_timeout_s)
+            nm = self._node_map()
+            frames = int(nm.AcquisitionBurstFrameCount.value)
+            shape = (frames, int(nm.Height.value), int(nm.Width.value))
+            self._camera.start()
+            self._acquiring = True
+            started = time.perf_counter()
+            try:
+                nm.TriggerSelector.value = "FrameStart"
+                nm.TriggerSoftware.execute()
+                try:
+                    with self._camera.fetch(timeout=timeout_s) as buffer:
+                        raw = [np.array(c.data, copy=True) for c in buffer.payload.components]
+                except Exception as error:
+                    if _is_timeout(error):
+                        message = no_reference_message(settings, timeout_s)
+                        LOGGER.warning("Lock-in burst: %s", message)
+                        raise LockInTimeout(message) from error
+                    raise
+            finally:
+                try:
+                    self._camera.stop()
+                except Exception as error:
+                    LOGGER.error("Lock-in camera stop after a burst failed: %r", error)
+                self._acquiring = False
+            elapsed = time.perf_counter() - started
+            if len(raw) != 2:
+                raise LockInCameraError(f"Expected 2 components (I, Q), got {len(raw)}")
+            raw_max = int(max(int(r.max()) for r in raw)) if raw[0].size else None
+            i = to_10bit(raw[0]).astype(np.uint16).reshape(shape)
+            q = to_10bit(raw[1]).astype(np.uint16).reshape(shape)
+            discard = discard_frames_for(self.identity.get("firmware"))
+            if discard:
+                i, q = i[discard:], q[discard:]
+            LOGGER.debug("Lock-in burst %s in %.3f s", i.shape, elapsed)
+            return LockInBurst(i=i, q=q, acquire_s=elapsed, frames_discarded=discard,
+                               settings=settings.to_dict(), read_back=dict(self.read_back),
+                               raw_max=raw_max)
+
+    # ---------------------------------------------------------------
+    # release
+    # ---------------------------------------------------------------
+
+    def _release_quietly(self):
+        camera, harvester = self._camera, self._harvester
+        self._camera = self._harvester = None
+        for step in (lambda: camera and camera.destroy(),
+                     lambda: harvester and harvester.reset()):
+            try:
+                step()
+            except Exception:
+                LOGGER.debug("Release after a failed connect", exc_info=True)
+
+    def close(self):
+        """Stop acquisition, LED off, destroy the device, reset Harvesters.
+        Each step is logged and the next still runs; a second close() does
+        nothing. HardwareManager bounds it at shutdown."""
+        with self._lock:
+            if self.closed or (self._camera is None and self._harvester is None):
+                self.closed = True
+                return
+            self.close_problems = []
+            camera, harvester = self._camera, self._harvester
+            steps = []
+            if camera is not None:
+                steps += [("stop", camera.stop),
+                          ("LED off", lambda: self._led_off(camera.remote_device.node_map)),
+                          ("destroy", camera.destroy)]
+            if harvester is not None:
+                steps.append(("harvester reset", harvester.reset))
+            for name, step in steps:
+                try:
+                    step()
+                except Exception as error:
+                    LOGGER.error("Lock-in camera close: %s failed: %r", name, error)
+                    self.close_problems.append(f"{name} failed: {error}")
+            self._camera = self._harvester = None
+            self._acquiring = False
+            self.closed = True
+            LOGGER.debug("Lock-in camera closed")
+
+
+def read_back_text(rb: dict) -> str:
+    """One line for logs: values, with External-mode limits marked."""
+    if not rb:
+        return "nothing read back"
+    limit = rb.get("reference_frequency_kind") == UPPER_LIMIT
+
+    def num(v, fmt="{:g}"):
+        return "?" if v is None else fmt.format(v)
+
+    text = (f"f_ref {num(rb.get('reference_frequency_hz'), '{:.1f}')} Hz"
+            f"{' (upper limit)' if limit else ''}, frame rate "
+            f"{num(rb.get('frame_rate_hz'), '{:.1f}')}/s{' (upper limit)' if limit else ''}, "
+            f"NP {num(rb.get('n_periods'))}, frames {num(rb.get('burst_frames'))}, "
+            f"sensitivity {num(rb.get('sensitivity'))}, {rb.get('coupling') or '?'}")
+    temps = rb.get("temperatures_c") or {}
+    if temps:
+        text += ", " + ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items())
+    return text

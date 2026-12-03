@@ -143,6 +143,11 @@ ALLOWED_FILES = frozenset(
         "test_microwave_state.py",
         "test_logging_setup.py",
         "test_zero_field_saved_images.py",
+        "test_lockin_camera_driver.py",
+        "test_lockin_camera_sim.py",
+        "test_lockin_camera_hardware_manager.py",
+        "test_lockin_camera_window.py",
+        "test_pulse_streamer_loop.py",
     }
 )
 

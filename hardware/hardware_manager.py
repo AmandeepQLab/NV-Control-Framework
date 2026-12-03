@@ -20,6 +20,8 @@ from hardware.power_supply import (
     E3632A,
 )
 from hardware.magnet import Magnet
+from hardware.lockin_camera.heliCam_c4 import HeliCamC4
+from hardware.lockin_camera.sim_lockin_camera import SimLockInCamera
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +32,11 @@ PULSE_STREAMER_CLOSE_TIMEOUT_S = 5.0
 # Same bound for the SG386 (VISA timeout 5 s per call) and the camera.
 MICROWAVE_CLOSE_TIMEOUT_S = 5.0
 CAMERA_CLOSE_TIMEOUT_S = 5.0
+# And for the lock-in camera (heliCam C4): stop, LED off, destroy, reset.
+LOCKIN_CAMERA_CLOSE_TIMEOUT_S = 5.0
+
+LOCKIN_CAMERA_SECTION = "lockInCamera"
+LOCKIN_CAMERA_LABEL = "Lock-in camera"
 
 
 def run_bounded(function, timeout_s, label="call"):
@@ -144,9 +151,13 @@ class HardwareManager:
         summary then shows it FAILED and the later devices not started."""
         self._init_step = None
         self._startup_rf_off = None
+        self._lockin_error = None
         error = None
         try:
             self._initialize_devices()
+            # Optional, and never a startup blocker: a missing or failing
+            # lock-in camera is a WARN row and the app runs without it.
+            self._initialize_lockin_camera()
         except Exception as exc:
             error = exc
             LOGGER.exception("Hardware initialization failed at %s", self._init_step)
@@ -350,6 +361,52 @@ class HardwareManager:
         self._init_step = None
         LOGGER.debug("Available hardware: %s", ", ".join(self.hardware))
     # =====================================================
+    # LOCK-IN CAMERA (optional: setupInfo.json "lockInCamera")
+    # =====================================================
+
+    def lockin_camera_config(self):
+        """The "lockInCamera" section, or None (device not configured)."""
+        config = getattr(self.cfg, "config", None)
+        if not isinstance(config, dict):
+            return None
+        section = config.get(LOCKIN_CAMERA_SECTION)
+        return section if isinstance(section, dict) else None
+
+    def _initialize_lockin_camera(self):
+        section = self.lockin_camera_config()
+        if section is None:
+            LOGGER.debug("No %s section: lock-in camera not configured", LOCKIN_CAMERA_SECTION)
+            return
+        defaults = dict(section.get("defaults") or {})
+        for key in ("referenceInput", "recordingTriggerInput"):
+            if key in section:
+                defaults[key] = section[key]
+        try:
+            kind = "sim" if self.force_sim else str(section.get("type", "")).lower()
+            if kind == "helicamc4":
+                camera = HeliCamC4(
+                    serial_number=section.get("serialNumber"),
+                    cti_file=section.get("ctiFile"),
+                    ip_address=section.get("ipAddress"),
+                    defaults=defaults,
+                )
+            elif kind == "sim":
+                camera = SimLockInCamera(
+                    pulse_streamer=self.hardware.get("pulse_streamer"),
+                    channel_map=self.hardware.get("channels"),
+                    defaults=defaults,
+                )
+            else:
+                raise ValueError(f"Unknown lock-in camera type: {section.get('type')!r}")
+            camera.connect()
+        except Exception as error:
+            self._lockin_error = error
+            LOGGER.warning("Lock-in camera not available (the app continues without it): %r",
+                           error, exc_info=True)
+            return
+        self.hardware["lockin_camera"] = camera
+
+    # =====================================================
     # GET HARDWARE
     # =====================================================
 
@@ -423,6 +480,22 @@ class HardwareManager:
             f"{axis.name} ch{axis.flip_channel}" for axis in getattr(device, "axes", ()))
         return state, f"relays {relays}" if relays else ""
 
+    def _lockin_startup_row(self, failed):
+        """The lock-in camera row, or None when it is not configured (no
+        "lockInCamera" section: setups without one see no row at all)."""
+        if self.lockin_camera_config() is None:
+            return None
+        device = self.hardware.get("lockin_camera")
+        if device is not None:
+            if isinstance(device, SimLockInCamera):
+                return LOCKIN_CAMERA_LABEL, "SIM", "simulated"
+            return LOCKIN_CAMERA_LABEL, "OK", device.identity_text()
+        error = getattr(self, "_lockin_error", None)
+        if error is not None:
+            return (LOCKIN_CAMERA_LABEL, "WARN",
+                    f"not available: {short_reason(error, 50)} (see log); app continues")
+        return LOCKIN_CAMERA_LABEL, "-", "not started" if failed else "not configured"
+
     def startup_rows(self, error=None):
         rows = []
         failed = self._init_step if error is not None else None
@@ -434,9 +507,13 @@ class HardwareManager:
                 rows.append((label, "FAILED", f"{short_reason(error)} (see log)"))
             else:
                 rows.append((label, "-", "not started" if failed else "not configured"))
+        lockin = self._lockin_startup_row(failed)
+        if lockin is not None:
+            rows.append(lockin)
         channels = self.hardware.get("channels") or {}
         named = [(name, channels[key]) for key, name in
-                 (("greenLaser", "laser"), ("MW", "MW"), ("detector", "detector"))
+                 (("greenLaser", "laser"), ("MW", "MW"), ("detector", "detector"),
+                  ("lockInReference", "lock-in ref"))
                  if key in channels]
         if named:
             rows.append(("Channels", "", ", ".join(f"{n} {c}" for n, c in named)))
@@ -616,6 +693,16 @@ class HardwareManager:
             report = self._release_device("camera", (), CAMERA_CLOSE_TIMEOUT_S)
             rows.append(self._release_row(
                 "Camera", report, "acquisition stopped, closed", CAMERA_CLOSE_TIMEOUT_S))
+        if self.hardware.get("lockin_camera") is not None:
+            report = self._release_device(
+                "lockin_camera", (), LOCKIN_CAMERA_CLOSE_TIMEOUT_S)
+            problems = list(getattr(self.hardware["lockin_camera"], "close_problems", None) or [])
+            if problems and report["status"] == "ok":
+                report["problems"].extend(problems)
+            rows.append(self._release_row(
+                LOCKIN_CAMERA_LABEL, report,
+                "acquisition stopped, LED off, device released",
+                LOCKIN_CAMERA_CLOSE_TIMEOUT_S))
 
         self.shutdown_rows = rows
         self.log_shutdown_summary(rows, time.monotonic() - started)

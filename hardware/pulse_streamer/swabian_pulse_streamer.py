@@ -5,6 +5,13 @@ import re
 
 from pulsestreamer import PulseStreamer, OutputState
 
+from hardware.pulse_streamer.loop_sequence import (
+    compile_loop,
+    loop_state,
+    reference_period_ns,
+    square_wave,
+)
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -56,6 +63,8 @@ class SwabianPulseStreamer:
         self.version_note = None
         # close(): problems in its steps (for the shutdown summary).
         self.close_problems = []
+        # The exact-period loop now streaming (start_loop()), or None.
+        self.loop = None
 
     def connect(self):
         # The client prints a banner and a firmware/client version notice
@@ -133,6 +142,13 @@ class SwabianPulseStreamer:
 
         return compiled
 
+    def _end_loop_for(self, caller):
+        if self.loop is not None:
+            LOGGER.warning("%s replaces the running %.3f Hz loop on channel(s) %s; "
+                           "the loop has stopped", caller, self.loop["frequency_hz"],
+                           sorted(self.loop["channels"]))
+            self.loop = None
+
     def run(self, n_runs=None, final=None):
         """Stream the loaded sequence to hardware.
 
@@ -158,6 +174,7 @@ class SwabianPulseStreamer:
         already holds each channel at while the sequence is playing.
         """
         compiled = self.compile_sequence()
+        self._end_loop_for("run()")
 
         seq = self.ps.createSequence()
 
@@ -210,6 +227,7 @@ class SwabianPulseStreamer:
             for p in self.sequence.digital_pulses:
                 channels.add(p.channel)
 
+        self._end_loop_for("reset_outputs()")
         seq = self.ps.createSequence()
 
         for ch in channels:
@@ -227,7 +245,16 @@ class SwabianPulseStreamer:
     def sync_outputs(self):
         """
         Synchronize cached persistent digital outputs with hardware.
+
+        While a loop runs (start_loop()), the loop is streamed again with
+        the new persistent levels instead, so a relay change neither stops
+        the lock-in reference nor leaves the relay at its old level.
         """
+        if self.loop is not None:
+            self._stream_loop(self.loop["period_ns"], self.loop["windows"])
+            LOGGER.debug("sync_outputs: loop re-streamed with persistent levels %s",
+                         self.persistent_outputs)
+            return
         seq = self.ps.createSequence()
 
         for channel, state in self.persistent_outputs.items():
@@ -243,6 +270,54 @@ class SwabianPulseStreamer:
         Return the persistent state stored for one digital output.
         """
         return self.persistent_outputs.get(channel, False)
+
+    # =====================================================
+    # EXACT-PERIOD LOOPS (lock-in camera reference)
+    # =====================================================
+
+    def _persistent_state(self):
+        return OutputState(
+            digi=[ch for ch, state in self.persistent_outputs.items() if state])
+
+    def _stream_loop(self, period_ns, high_windows):
+        compiled = compile_loop(period_ns, high_windows, self.persistent_outputs)
+        seq = self.ps.createSequence()
+        for ch, pattern in compiled.items():
+            seq.setDigital(ch, pattern)
+        self.ps.stream(seq, n_runs=PulseStreamer.REPEAT_INFINITELY,
+                       final=self._persistent_state())
+        self.loop = loop_state(period_ns, high_windows)
+        return compiled
+
+    def start_loop(self, period_ns, high_windows):
+        """Loop one exact *period_ns* pass forever (no tail): channels in
+        *high_windows* ({ch: [(start_ns, duration_ns)]}) are HIGH inside
+        their windows, every other channel holds its persistent level.
+        Replaces whatever was streaming. Returns the compiled patterns."""
+        compiled = self._stream_loop(period_ns, high_windows)
+        LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s",
+                    self.loop["frequency_hz"], int(period_ns), sorted(high_windows))
+        return compiled
+
+    def start_reference_loop(self, frequency_hz, channel):
+        """A 50 % square wave on *channel* at the whole-ns period closest to
+        *frequency_hz*. Returns the actual frequency, 1e9 / period."""
+        period = reference_period_ns(frequency_hz)
+        self.start_loop(period, {channel: square_wave(period)})
+        return self.loop["frequency_hz"]
+
+    def stop_loop(self):
+        """End a running loop: every channel to its persistent level
+        (relays kept, the reference and MW channels LOW). Safe without a
+        loop."""
+        if self.loop is None:
+            return
+        self.loop = None
+        self.ps.constant(self._persistent_state())
+        LOGGER.info("Loop stopped; outputs at their persistent levels")
+
+    def loop_active(self):
+        return self.loop is not None
 
     def close(self):
         """Release the Pulse Streamer at shutdown. Safe to call twice.
@@ -262,6 +337,7 @@ class SwabianPulseStreamer:
         if self.ps is None:
             return
         self.close_problems = []
+        self.loop = None  # ended by the steps below (no "replaced" warning)
         try:
             # Shutdown wants everything de-energized -- including the
             # relay -- unlike the per-frame reset_outputs() default, which
@@ -277,4 +353,5 @@ class SwabianPulseStreamer:
             self.close_problems.append(f"stop failed: {error}")
         self.ps = None
         self.sequence = None
+        self.loop = None
         LOGGER.debug("Closed")

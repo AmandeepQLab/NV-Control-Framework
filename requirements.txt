@@ -24,4 +24,9 @@ PyVISA==1.16.2
 pyserial==3.5
 andor3==0.3.4
 pulsestreamer==2.1.0
+# heliCam C4 lock-in camera (GenICam/GenTL). Needs the Heliotis producer
+# diaphus.cti from C4Utility to reach the real camera; --sim and the tests
+# don't import them (the driver imports harvesters when it connects).
+harvesters==1.4.3
+genicam==1.6.0
 pytest==9.1.1

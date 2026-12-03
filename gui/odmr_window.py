@@ -16,6 +16,7 @@ import numpy as np # type: ignore
 import time
 
 from framework.logging_setup import format_duration
+from framework.pulse_streamer_use import busy_reason as pulse_streamer_busy_reason
 
 from PyQt6.QtWidgets import QMainWindow, QMessageBox, QDialog # type: ignore
 from PyQt6.QtCore import QThread, pyqtSignal # type: ignore
@@ -270,6 +271,17 @@ class ODMRWindow(ConfirmCloseMixin, QMainWindow):
         )
         return False
 
+    def _preflight_pulse_streamer(self):
+        """False (after telling the user) while another tool -- the Lock-in
+        Camera window's reference loop or test burst -- holds the Pulse
+        Streamer (framework/pulse_streamer_use.py)."""
+        get = getattr(self.hardware, "get", None)
+        reason = pulse_streamer_busy_reason(get("pulse_streamer") if callable(get) else None)
+        if reason is None:
+            return True
+        QMessageBox.critical(self, "Pulse Streamer in use", reason)
+        return False
+
     # =====================================================
     # RUN / STOP TOGGLE
     # =====================================================
@@ -292,6 +304,8 @@ class ODMRWindow(ConfirmCloseMixin, QMainWindow):
         """Start a run; with the stability check on, wait for stable counts
         first. With it off this is exactly run_odmr()."""
         # Refuse an unreachable field before waiting, not after.
+        if not self._preflight_pulse_streamer():
+            return
         if not self._preflight_magnet_field(self.panel.get_config()):
             return
         settings = self.panel.stability_group.get_settings()
@@ -361,6 +375,8 @@ class ODMRWindow(ConfirmCloseMixin, QMainWindow):
         config = self.panel.get_config()
         # Checked again just before starting (the form or the magnet may
         # have changed during a stability wait); nothing has started yet.
+        if not self._preflight_pulse_streamer():
+            return
         if not self._preflight_magnet_field(config):
             return
         config["exposure_s"] = acquisition_state.exposure_s

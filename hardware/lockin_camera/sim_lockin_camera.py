@@ -1,0 +1,201 @@
+"""Simulated heliCam C4: same methods as HeliCamC4, no SDK.
+
+What it models (enough to exercise the driver's callers and the Lock-in
+Camera window, not the camera's physics):
+- I and Q at FS/2 = 512 plus a seeded per-pixel fixed pattern, Gaussian
+  noise, 10-bit rounding and clipping, and a few dead pixels reading 0 in
+  every frame (as seen on the real sensor).
+- The LED test module: with the LED generator on, a beat at
+  f_ref - f_LED rotating in the I/Q plane, ~55 counts at sensitivity 0.05,
+  10 % amplitude and 10 periods per frame (measured on the rig with the
+  heliViewer starter config); scaled linearly with sensitivity, amplitude
+  and periods per frame.
+- The external reference: with reference_source "External" a burst needs
+  the injected Pulse Streamer to be looping a reference on the lock-in
+  reference channel; f_ref is then the loop's frequency. Without it the
+  burst raises LockInTimeout, as the real camera's fetch() does.
+- Read-back like the real camera: with an External reference the actual
+  frequency and frame rate read target x (1 + deviation).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import numpy as np
+
+from hardware.lockin_camera.burst import LockInBurst
+from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT
+from hardware.lockin_camera.settings import (
+    FULL_SCALE,
+    HALF_SCALE,
+    LedSettings,
+    LockInCameraError,
+    LockInSettings,
+    LockInTimeout,
+    frame_periods,
+    no_reference_message,
+    validate,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+SENSOR_SHAPE = (542, 512)          # (height, width), as the real S41U
+REFERENCE_CHANNEL_NAME = "lockInReference"
+DEFAULT_REFERENCE_CHANNEL = 4
+# Longest the simulator waits before reporting a missing reference, so
+# tests and --sim stay quick (the real camera waits the full timeout).
+SIM_TIMEOUT_WAIT_S = 0.2
+
+
+class SimLockInCamera:
+
+    def __init__(self, pulse_streamer=None, channel_map=None, shape=SENSOR_SHAPE,
+                 seed=1, defaults=None, noise_counts=2.0, fixed_pattern_counts=6.0,
+                 dead_pixels=3, serial_number="sim"):
+        self.pulse_streamer = pulse_streamer
+        self.channel_map = dict(channel_map or {})
+        self.shape = tuple(shape)
+        self.serial_number = serial_number
+        self.defaults = LockInSettings.from_config(defaults)
+        self.noise_counts = float(noise_counts)
+        self._rng = np.random.default_rng(seed)
+        self._fixed_pattern = self._rng.normal(0.0, fixed_pattern_counts, self.shape)
+        flat = self._rng.choice(self.shape[0] * self.shape[1],
+                                size=min(dead_pixels, self.shape[0] * self.shape[1]),
+                                replace=False)
+        self.dead_pixels = np.unravel_index(flat, self.shape)
+        self._lock = threading.RLock()
+        self._connected = False
+        self.settings = None
+        self.read_back = {}
+        self.led = LedSettings()
+        self.identity = {}
+        self.closed = False
+        self.close_problems = []
+        self.bursts = 0
+
+    @property
+    def connected(self):
+        return self._connected
+
+    @property
+    def reference_channel(self):
+        return self.channel_map.get(REFERENCE_CHANNEL_NAME, DEFAULT_REFERENCE_CHANNEL)
+
+    def connect(self):
+        with self._lock:
+            self._connected = True
+            self.closed = False
+            self.led = LedSettings()
+            self.identity = {"model": "heliCam C4 (simulated)", "sensor": "S41U (simulated)",
+                             "firmware": "1.11.0", "serial": self.serial_number,
+                             "width": self.shape[1], "height": self.shape[0]}
+            LOGGER.debug("Connected (simulated)")
+
+    def identity_text(self):
+        return "simulated"
+
+    def _check(self):
+        if not self._connected:
+            raise LockInCameraError("Lock-in camera is not connected")
+
+    def configure(self, settings: LockInSettings) -> dict:
+        validate(settings)
+        with self._lock:
+            self._check()
+            self.settings = settings
+            self.led = settings.led
+            factor = (1 + settings.expected_deviation_percent / 100.0) if settings.external else 1.0
+            f_actual = settings.reference_frequency_hz * factor
+            kind = UPPER_LIMIT if settings.external else EXACT
+            self.read_back = {
+                "reference_frequency_hz": f_actual,
+                "reference_frequency_kind": kind,
+                "frame_rate_hz": f_actual / frame_periods(settings),
+                "frame_rate_kind": kind,
+                "n_periods": settings.n_periods,
+                "blank_periods": settings.blank_periods,
+                "burst_frames": settings.burst_frames,
+                "sensitivity": settings.sensitivity,
+                "coupling": settings.coupling,
+                "reference_source": settings.reference_source,
+                "reference_input": settings.reference_input if settings.external else None,
+                "expected_deviation_percent": settings.expected_deviation_percent,
+                "recording_trigger": settings.recording_trigger,
+                "temperatures_c": {"Mainboard": 41.0, "Optic": 35.0},
+            }
+            return dict(self.read_back)
+
+    def read_temperatures(self):
+        return {"Mainboard": 41.0, "Optic": 35.0}
+
+    def set_led(self, led: LedSettings):
+        with self._lock:
+            self._check()
+            self.led = led
+
+    def led_off(self):
+        with self._lock:
+            self.led = LedSettings(enabled=False)
+            return True
+
+    def _external_reference_hz(self):
+        """The frequency the Pulse Streamer is looping on the reference
+        channel, or None."""
+        pulse = self.pulse_streamer
+        loop = getattr(pulse, "loop", None) if pulse is not None else None
+        if not loop or self.reference_channel not in loop.get("channels", ()):
+            return None
+        return 1e9 / loop["period_ns"]
+
+    def acquire_burst(self, timeout_s=None) -> LockInBurst:
+        with self._lock:
+            self._check()
+            settings = self.settings
+            if settings is None:
+                raise LockInCameraError("Configure the lock-in camera before a burst")
+            timeout_s = float(timeout_s or settings.fetch_timeout_s)
+            started = time.perf_counter()
+            if settings.external:
+                f_ref = self._external_reference_hz()
+                if f_ref is None:
+                    time.sleep(min(timeout_s, SIM_TIMEOUT_WAIT_S))
+                    raise LockInTimeout(no_reference_message(settings, timeout_s))
+            else:
+                f_ref = settings.reference_frequency_hz
+            frames = settings.burst_frames
+            t = np.arange(frames) * frame_periods(settings) / f_ref
+            base = HALF_SCALE + self._fixed_pattern
+            i = np.empty((frames, *self.shape), dtype=np.float32)
+            q = np.empty_like(i)
+            i[:] = base
+            q[:] = base
+            if self.led.enabled:
+                amplitude = (55.0 * settings.sensitivity / 0.05
+                             * self.led.amplitude_percent / 10.0 * settings.n_periods / 10.0)
+                phase = 2 * np.pi * (f_ref - self.led.frequency_hz) * t
+                i += (amplitude * np.cos(phase))[:, None, None]
+                q += (amplitude * np.sin(phase))[:, None, None]
+            if self.noise_counts:
+                i += self._rng.normal(0.0, self.noise_counts, i.shape).astype(np.float32)
+                q += self._rng.normal(0.0, self.noise_counts, q.shape).astype(np.float32)
+            i = np.clip(np.rint(i), 0, FULL_SCALE).astype(np.uint16)
+            q = np.clip(np.rint(q), 0, FULL_SCALE).astype(np.uint16)
+            i[(slice(None), *self.dead_pixels)] = 0
+            q[(slice(None), *self.dead_pixels)] = 0
+            self.bursts += 1
+            return LockInBurst(i=i, q=q, acquire_s=time.perf_counter() - started,
+                               settings=settings.to_dict(), read_back=dict(self.read_back),
+                               raw_max=int(max(i.max(), q.max())) * 4)
+
+    def close(self):
+        with self._lock:
+            if self.closed:
+                return
+            self.led = LedSettings(enabled=False)
+            self._connected = False
+            self.closed = True
+            LOGGER.debug("Closed (simulated)")

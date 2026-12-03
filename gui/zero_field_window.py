@@ -50,6 +50,7 @@ from framework.paths import ensure_writable_directory
 from framework import saved_image_data
 from utils.camera_diagnostics import log_event
 from framework.logging_setup import format_duration
+from framework.pulse_streamer_use import busy_reason as pulse_streamer_busy_reason
 
 
 LOGGER = logging.getLogger(__name__)
@@ -315,6 +316,10 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
             self._start_run(config, output_directory)
             return
         # Refuse an unreachable sweep before waiting, not after.
+        reason = self._pulse_streamer_busy()
+        if reason is not None:
+            QMessageBox.critical(self, "Pulse Streamer in use", reason)
+            return
         if not self._preflight_field_range(config):
             return
         self._single_stability_wait = True
@@ -345,6 +350,12 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
             f"Status: Not started — stability check {record['stability_outcome']}"
         )
 
+    def _pulse_streamer_busy(self):
+        """Why the Pulse Streamer can't be used now (framework/
+        pulse_streamer_use.py), or None."""
+        get = getattr(self.hardware, "get", None)
+        return pulse_streamer_busy_reason(get("pulse_streamer") if callable(get) else None)
+
     def _start_run(self, config, output_directory, interactive=True,
                    stability_record=None):
         """Validate *config* and start its worker; the one start path for
@@ -357,6 +368,13 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
         dialog, and records the returned reason instead.
         """
         output_directory = Path(output_directory)
+
+        # Another tool (the Lock-in Camera window) holds the Pulse Streamer.
+        reason = self._pulse_streamer_busy()
+        if reason is not None:
+            if interactive:
+                QMessageBox.critical(self, "Pulse Streamer in use", reason)
+            return reason
 
         # Reject an unreachable sweep before any state changes, any thread
         # exists, or any hardware is touched.

@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import ( # type: ignore
 )
 from PyQt6.QtCore import QSignalBlocker, QTimer, pyqtSignal # type: ignore
 from gui.magnet_window import MagnetControlWindow
+from gui.lockin_camera_window import LockInCameraWindow
 from experiments.odmr_experiment import ODMRExperiment
 from experiments.zero_field_experiment import ZeroFieldExperiment
 from config.config_manager import ConfigManager
@@ -108,6 +109,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         # window -> (experiment_name, magnet_is_swept).
         self._running_experiments = {}
         self.magnet_window = None
+        self.lockin_camera_window = None
         self._init_close_state()
 
         self.setWindowTitle("NV Control")
@@ -371,6 +373,21 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         )
         hardware_layout.addWidget(self.open_magnet_button)
 
+        self.open_lockin_camera_button = QPushButton("Lock-in Camera")
+        self.open_lockin_camera_button.setMinimumHeight(36)
+        self.open_lockin_camera_button.clicked.connect(self.open_lockin_camera_window)
+        if self.hardware.get("lockin_camera") is not None:
+            self.open_lockin_camera_button.setToolTip(
+                "Open the lock-in camera (heliCam C4) window: test bursts with the "
+                "LED test module, internal or external reference, the Pulse Streamer "
+                "reference on ch4, read-back values. Refused while an experiment runs.")
+        else:
+            self.open_lockin_camera_button.setEnabled(False)
+            self.open_lockin_camera_button.setToolTip(
+                "No lock-in camera: setupInfo.json has no \"lockInCamera\" section, or "
+                "the camera failed to connect at startup (see the startup summary / log).")
+        hardware_layout.addWidget(self.open_lockin_camera_button)
+
         left_panel.addStretch()
 
         # =====================================================
@@ -510,6 +527,29 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             )
         )
 
+    # =====================================================
+    # OPEN LOCK-IN CAMERA WINDOW
+    # =====================================================
+
+    def open_lockin_camera_window(self):
+        """The heliCam C4 tool window: one instance, shown again if hidden.
+        It refuses bursts and the Pulse Streamer reference while an
+        experiment runs (experiment_started/_finished), and its burst
+        threads join the worker registry, so exit waits for them."""
+        if self._present_existing_window(self.lockin_camera_window):
+            return
+        window = LockInCameraWindow(
+            self.hardware,
+            experiment_running=lambda: (self._combined_experiment_state()[0]
+                                        if self._running_experiments else None),
+        )
+        self.lockin_camera_window = window
+        self.experiment_started.connect(window.on_experiment_started)
+        self.experiment_finished.connect(window.on_experiment_finished)
+        window.burst_started.connect(lambda: self._register_worker_thread(window))
+        window.destroyed.connect(lambda: setattr(self, "lockin_camera_window", None))
+        window.show()
+
     # =========================================================
     # EXPERIMENT LIFETIME (magnet control lock)
     # =========================================================
@@ -622,6 +662,9 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         for thread, window in self._worker_threads.items():
             if window in self._running_experiments:
                 return None
+            busy = getattr(window, "busy", None)
+            if callable(busy) and busy():
+                return None  # e.g. a lock-in test burst still running
             finishing.append(thread)
         return finishing
 
@@ -1282,6 +1325,12 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             facts.append("SG386: RF output switched off, connection closed.")
         if hardware.get("camera") is not None:
             facts.append("Camera: live view and acquisition stopped, camera closed.")
+        if hardware.get("lockin_camera") is not None:
+            facts.append("Lock-in camera: acquisition stopped, LED test generator off, "
+                         "device released.")
+        window = getattr(self, "lockin_camera_window", None)
+        if window is not None and getattr(window, "reference_loop_button", None) is not None                 and window.reference_loop_button.isChecked():
+            facts.append("Lock-in reference on the Pulse Streamer stops.")
         panel = getattr(self, "count_statistics_panel", None)
         log = getattr(panel, "log", None)
         if log is not None:
@@ -1322,6 +1371,19 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             except Exception:
                 LOGGER.exception("Failed to close the magnet window")
             self.magnet_window = None
+        lockin_window = getattr(self, "lockin_camera_window", None)
+        if lockin_window is not None:
+            try:
+                if lockin_window.burst_running():
+                    # Only after a forced close: never delete a live QThread;
+                    # hide the window, the burst ends by its fetch timeout.
+                    lockin_window.hide()
+                else:
+                    close_without_confirmation(lockin_window)
+                    lockin_window.deleteLater()
+            except Exception:
+                LOGGER.exception("Failed to close the lock-in camera window")
+            self.lockin_camera_window = None
         analysis_window = getattr(self, "odmr_analysis_window", None)
         if analysis_window is not None:
             try:

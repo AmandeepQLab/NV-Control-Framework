@@ -1,0 +1,771 @@
+"""Lock-in Camera window (main window, Hardware card): heliCam C4 test tool.
+
+Configures the camera, takes one test burst on a worker thread, and shows
+the frame-mean I and Q, an image (I, Q, amplitude, phase, beat RMS), the
+beat frequency (for the LED test module), saturation / bad pixels and the
+read-back values. "Run reference on ch4" loops an exact-period square wave
+on the Pulse Streamer's lock-in reference channel for an External
+reference. Commissioning tool only: nothing is saved.
+
+Pulse Streamer sharing: while an experiment that streams sequences (ODMR,
+Zero Field) runs, this window refuses bursts and the reference loop; while
+this window holds the Pulse Streamer (loop or burst), it is claimed in
+framework/pulse_streamer_use.py and the experiment windows refuse to start.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import replace
+
+import numpy as np
+import pyqtgraph as pg  # type: ignore
+from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtWidgets import (
+    QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    QPushButton, QSplitter, QVBoxLayout, QWidget,
+)
+
+from framework import lockin_analysis as analysis
+from framework import pulse_streamer_use
+from gui import style
+from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
+from gui.widgets import run_button
+from gui.widgets.collapsible_section import CollapsibleSection
+from hardware.lockin_camera.heliCam_c4 import UPPER_LIMIT
+from hardware.lockin_camera.settings import (
+    BURST_FRAMES_MAX, BURST_FRAMES_MIN, COUPLINGS, REFERENCE_INPUTS,
+    REFERENCE_MAX_HZ, REFERENCE_SOURCES, LedSettings, LockInSettings,
+    frame_periods, validate,
+)
+from hardware.pulse_streamer.loop_sequence import frequency_hz, reference_period_ns
+
+LOGGER = logging.getLogger(__name__)
+
+OWNER = "the Lock-in Camera window"
+REFERENCE_CHANNEL_NAME = "lockInReference"
+RECORDING_OFF = "Off (start at once)"
+
+BURST_TOOLTIP = {
+    run_button.IDLE: "Configure the lock-in camera with the settings below and take one "
+                     "burst of frames. Nothing is saved; the result is shown on the right.",
+    run_button.RUNNING: "A burst is being taken. It can't be interrupted; it ends when the "
+                        "data arrive or the fetch timeout expires.",
+    run_button.BLOCKED: "Not available now (an experiment is using the Pulse Streamer, or "
+                        "the lock-in camera is missing).",
+}
+
+
+def _tipped(text, field):
+    label = QLabel(text)
+    label.setToolTip(field.toolTip())
+    return label
+
+
+class BurstWorker(QObject):
+    """configure() + acquire_burst() + analysis, off the GUI thread."""
+
+    finished = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, camera, settings):
+        super().__init__()
+        self.camera = camera
+        self.settings = settings
+
+    def run(self):
+        try:
+            read_back = self.camera.configure(self.settings)
+            burst = self.camera.acquire_burst(self.settings.fetch_timeout_s)
+            mean_i, mean_q = analysis.frame_means(burst.i, burst.q)
+            result = {
+                "burst": burst, "read_back": read_back,
+                "mean_i": mean_i, "mean_q": mean_q,
+                "stats_i": analysis.channel_statistics(burst.i),
+                "stats_q": analysis.channel_statistics(burst.q),
+                "beat": analysis.fit_beat(mean_i, mean_q),
+                "settings": self.settings,
+            }
+        except Exception as error:  # reported in the window, logged there
+            LOGGER.debug("Test burst failed", exc_info=True)
+            self.failed.emit(str(error) or repr(error))
+            return
+        self.finished.emit(result)
+
+
+class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
+
+    # A burst worker thread started / ended (MainWindow registers it for
+    # close safety, like an experiment's worker).
+    burst_started = pyqtSignal()
+    burst_ended = pyqtSignal()
+
+    def __init__(self, hardware, experiment_running=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Lock-in Camera")
+        self.hardware = hardware or {}
+        self.camera = self.hardware.get("lockin_camera")
+        self.pulse = self.hardware.get("pulse_streamer")
+        self.reference_channel = (self.hardware.get("channels") or {}).get(REFERENCE_CHANNEL_NAME)
+        self._experiment = experiment_running() if callable(experiment_running) else None
+        self._thread = None
+        self._worker = None
+        self._close_after_burst = False
+        self.last_result = None
+        self.last_error = None
+        defaults = getattr(self.camera, "defaults", None) or LockInSettings()
+        self._build(defaults)
+        self._loop_timer = QTimer(self)
+        self._loop_timer.setInterval(1000)
+        self._loop_timer.timeout.connect(self._check_loop)
+        self._loop_timer.start()
+        self._update_controls()
+        self.resize(1250, 820)
+
+    # ------------------------------------------------------------------
+    # layout
+    # ------------------------------------------------------------------
+
+    def _build(self, d: LockInSettings):
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QHBoxLayout(central)
+        splitter = QSplitter()
+        outer.addWidget(splitter)
+
+        # ---- left column: fixed top + scrolling controls ----
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self.burst_button = QPushButton("Test burst")
+        self.burst_button.setMinimumHeight(36)
+        self.burst_button.clicked.connect(self.start_burst)
+        left_layout.addWidget(self.burst_button)
+        self.status_label = style.status_label(
+            "Ready.", "What the window is doing, and the outcome of the last burst.")
+        left_layout.addWidget(self.status_label)
+
+        content = QWidget()
+        self.control_scroll_area, column = style.control_column(content)
+        left_layout.addWidget(self.control_scroll_area, 1)
+
+        # Lock-in card (essentials, open)
+        lockin_card, form = style.card("Lock-in")
+        self.lockin_card = lockin_card
+        self.reference_combo = QComboBox()
+        self.reference_combo.addItems(REFERENCE_SOURCES)
+        self.reference_combo.setCurrentText(d.reference_source)
+        self.reference_combo.setToolTip(
+            "Internal: the camera makes its own reference (LED test, checks without "
+            "the Pulse Streamer). External: the camera locks to the square wave on "
+            "the reference input (Pulse Streamer ch4 -> FI2). Without a signal there "
+            "the camera waits and the burst times out.")
+        form.addRow(_tipped("Reference:", self.reference_combo), self.reference_combo)
+        self.frequency_spin = style.double_spin(
+            1.0, REFERENCE_MAX_HZ, 3, d.reference_frequency_hz, " Hz",
+            "Reference (demodulation) frequency. Internal: 305 Hz - 135 kHz. External: "
+            "the Pulse Streamer runs the whole-ns period closest to it, and the camera "
+            "is set to that exact frequency. Default 1037 Hz: not a harmonic of 50/100 Hz "
+            "mains or room light. Locked while the reference runs.")
+        form.addRow(_tipped("Frequency:", self.frequency_spin), self.frequency_spin)
+        self.reference_loop_button = QPushButton(self._loop_button_text())
+        self.reference_loop_button.setCheckable(True)
+        self.reference_loop_button.toggled.connect(self._on_loop_toggled)
+        self.reference_loop_button.setToolTip(
+            "Loop a 50 % square wave at the frequency above on the Pulse Streamer's "
+            "lock-in reference channel (into the camera's FI2), until switched off. "
+            "Other outputs stay at their levels (magnet relays held, MW switch LOW). "
+            "While it runs, ODMR and Zero Field refuse to start.")
+        form.addRow(_tipped("Reference output:", self.reference_loop_button),
+                    self.reference_loop_button)
+        self.loop_label = style.muted(QLabel("Pulse Streamer reference: off"))
+        self.loop_label.setToolTip("The reference the Pulse Streamer is looping, if any: "
+                                   "exact frequency (1 / whole-ns period).")
+        form.addRow(self.loop_label)
+        self.n_periods_spin = style.int_spin(
+            1, 100, d.n_periods, "",
+            "Periods per frame (LockInTargetTimeConstantNPeriods): reference periods "
+            "demodulated per frame. More = narrower filter, more signal, fewer frames "
+            "per second (about f_ref / periods).")
+        form.addRow(_tipped("Periods per frame:", self.n_periods_spin), self.n_periods_spin)
+        self.frames_spin = style.int_spin(
+            BURST_FRAMES_MIN, BURST_FRAMES_MAX, d.burst_frames, "",
+            "Frames per burst (AcquisitionBurstFrameCount): even, 4-900. Each I+Q frame "
+            "is about 1.1 MB over GigE (a 60-frame burst took ~0.95 s at the rig).")
+        self.frames_spin.setSingleStep(2)
+        form.addRow(_tipped("Frames:", self.frames_spin), self.frames_spin)
+        self.sensitivity_spin = style.double_spin(
+            0.0, 1.0, 3, d.sensitivity, "",
+            "Sensitivity (LockInSensitivity, 0-1): fraction of each quarter period "
+            "that is exposed. 0.05 is Heliotis's value for the S41U sensor; raise it "
+            "only while the saturated fraction stays at 0.", step=0.01)
+        form.addRow(_tipped("Sensitivity:", self.sensitivity_spin), self.sensitivity_spin)
+        self.coupling_combo = QComboBox()
+        self.coupling_combo.addItems(COUPLINGS)
+        self.coupling_combo.setCurrentText(d.coupling)
+        self.coupling_combo.setToolTip(
+            "AC: the first period of each frame measures the background, which is "
+            "subtracted (for a small modulation on a large background, as NV "
+            "fluorescence; costs one period per frame). DC: no subtraction (the "
+            "heliViewer LED starter setting).")
+        form.addRow(_tipped("Coupling:", self.coupling_combo), self.coupling_combo)
+        column.addWidget(lockin_card)
+
+        # External reference section
+        self.external_section = CollapsibleSection(
+            "External reference", settings_key="lockin/external")
+        ext = self.external_section.body_layout()
+        self.deviation_spin = style.int_spin(
+            0, 100, d.expected_deviation_percent, " %",
+            "Expected frequency deviation of the external reference "
+            "(LockInExpectedFrequencyDeviation). Each quarter-period exposure is "
+            "shortened by 1 / (1 + deviation), so smaller gives more signal. The Pulse "
+            "Streamer clock is stable: 2 % is plenty.")
+        ext.addRow(_tipped("Deviation:", self.deviation_spin), self.deviation_spin)
+        self.input_combo = QComboBox()
+        self.input_combo.addItems(REFERENCE_INPUTS)
+        self.input_combo.setCurrentText(d.reference_input)
+        self.input_combo.setToolTip(
+            "Camera input of the external reference. FI2 is recommended by Heliotis "
+            "and wired to Pulse Streamer ch4. RTIO6/7 only below 10 kHz.")
+        ext.addRow(_tipped("Input:", self.input_combo), self.input_combo)
+        self.recording_combo = QComboBox()
+        self.recording_combo.addItems([RECORDING_OFF, "FI2", "FI3", "RTIO6", "RTIO7"])
+        self.recording_combo.setCurrentText(d.recording_trigger or RECORDING_OFF)
+        self.recording_combo.setToolTip(
+            "RecordingStart trigger. Off: recording starts right after the software "
+            "trigger. An input: it starts at that input's first rising edge, so every "
+            "burst starts at the same reference phase. FI2 with the reference also on "
+            "FI2 is untested (Heliotis's notebook uses two pins); try it at the rig.")
+        ext.addRow(_tipped("Recording trigger:", self.recording_combo), self.recording_combo)
+        self.external_section.set_summary_provider(self._external_summary)
+        column.addWidget(self.external_section)
+
+        # LED test module section
+        self.led_check = QCheckBox("On")
+        self.led_check.setToolTip(
+            "Drive the Heliotis LED test module from the camera's signal generator "
+            "(commissioning). With the LED a little below the reference frequency, "
+            "I and Q show a beat at f_ref - f_LED. Switched off when the window closes.")
+        self.led_section = CollapsibleSection(
+            "LED test module", checkbox=self.led_check, settings_key="lockin/led")
+        led = self.led_section.body_layout()
+        self.led_frequency_spin = style.double_spin(
+            1.0, REFERENCE_MAX_HZ, 3, d.reference_frequency_hz - 10.0, " Hz",
+            "LED modulation frequency. 10 Hz below a 1037 Hz reference gives a 10 Hz "
+            "beat (heliViewer starter: 9975 Hz against 10 kHz, 25 Hz).")
+        led.addRow(_tipped("Frequency:", self.led_frequency_spin), self.led_frequency_spin)
+        self.led_amplitude_spin = style.double_spin(
+            0.0, 100.0, 1, 10.0, " %",
+            "Peak-to-peak modulation amplitude, % of the LED's full range.")
+        led.addRow(_tipped("Amplitude:", self.led_amplitude_spin), self.led_amplitude_spin)
+        self.led_offset_spin = style.double_spin(
+            0.0, 100.0, 1, 20.0, " %", "DC offset, % of the LED's full range.")
+        led.addRow(_tipped("Offset:", self.led_offset_spin), self.led_offset_spin)
+        self.expected_beat_label = style.muted(QLabel())
+        self.expected_beat_label.setToolTip("f_ref - f_LED with the frequencies set above.")
+        led.addRow(self.expected_beat_label)
+        self.led_section.set_summary_provider(self._led_summary)
+        column.addWidget(self.led_section)
+
+        # Acquisition section
+        self.acquisition_section = CollapsibleSection(
+            "Acquisition", settings_key="lockin/acquisition")
+        acq = self.acquisition_section.body_layout()
+        self.timeout_spin = style.double_spin(
+            0.5, 600.0, 1, d.fetch_timeout_s, " s",
+            "Fetch timeout: how long a burst may take before giving up. With an "
+            "External reference and no signal the camera waits, so this is how long "
+            "until \"no reference on FI2?\" is reported.")
+        acq.addRow(_tipped("Fetch timeout:", self.timeout_spin), self.timeout_spin)
+        self.settle_spin = style.double_spin(
+            0.0, 30.0, 1, d.settle_s, " s",
+            "Wait after configuring, before the burst (Heliotis: 2.5 s, mainly for the "
+            "LED generator to settle).")
+        acq.addRow(_tipped("Settle:", self.settle_spin), self.settle_spin)
+        self.blank_spin = style.int_spin(
+            0, 100, d.blank_periods, "",
+            "Blank periods per frame (LockInTargetBlankDurationNPeriods): periods "
+            "without demodulation, to lower the frame rate without changing the "
+            "filter.")
+        acq.addRow(_tipped("Blank periods:", self.blank_spin), self.blank_spin)
+        self.acquisition_section.set_summary_provider(
+            lambda: f"Timeout {self.timeout_spin.value():g} s, settle "
+                    f"{self.settle_spin.value():g} s, {self.blank_spin.value()} blank")
+        column.addWidget(self.acquisition_section)
+        column.addStretch(1)
+        for section in (self.external_section, self.led_section, self.acquisition_section):
+            section.refresh_summary()
+        for widget in (self.frequency_spin, self.led_frequency_spin):
+            widget.valueChanged.connect(self._refresh_expected_beat)
+        self.reference_combo.currentTextChanged.connect(self._update_controls)
+        style.fit_column_width(self.control_scroll_area, content)
+        splitter.addWidget(left)
+
+        # ---- right: results, read-back, plot, image ----
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        result_card, result_form = style.card("Last burst")
+        self.result_labels = {}
+        for key, text, tip in (
+                ("burst", "Burst:", "Shape [frames, height, width] and the time from the "
+                                    "software trigger to the data (burst + transfer)."),
+                ("beat", "Beat:", "Beat of the frame means: fit of mean I + i·mean Q "
+                                  "to a rotating phasor. In cycles per frame (measured) "
+                                  "and in Hz using the frame rate shown, which is a "
+                                  "nominal value with an External reference."),
+                ("frame_rate", "Frame rate:", "Frames per second used for the beat in Hz. "
+                                              "Internal: the camera's FrameRate. External: "
+                                              "f_ref / periods per frame (+1 with AC), "
+                                              "nominal: the rig showed frames slightly "
+                                              "longer; not measured."),
+                ("i", "I:", "Range, mean, saturated fraction (values at 0 or 1023) and "
+                            "pixels stuck at a limit in every frame (likely defective)."),
+                ("q", "Q:", "As for I.")):
+            label = QLabel("—")
+            label.setWordWrap(True)
+            label.setToolTip(tip)
+            self.result_labels[key] = label
+            result_form.addRow(_tipped(text, label), label)
+        right_layout.addWidget(result_card)
+
+        readback_card, readback_form = style.card("Read back from the camera")
+        self.readback_labels = {}
+        for key, text, tip in (
+                ("reference", "Reference:", "LockInActualReferenceFrequency. Internal: the "
+                                            "exact frequency. External: an UPPER LIMIT "
+                                            "(target x (1 + deviation)), not a measurement: "
+                                            "it can't show whether a reference is present."),
+                ("frame_rate", "Frame rate:", "The camera's FrameRate; an upper limit with "
+                                              "an External reference, as above."),
+                ("settings", "Settings:", "Periods per frame, frames per burst, "
+                                          "sensitivity and coupling as the camera reports them."),
+                ("temperature", "Temperature:", "DeviceTemperature per location (the fixed "
+                                                "pattern depends on it)."),
+                ("camera", "Camera:", "Model, sensor, serial and firmware.")):
+            label = QLabel("—")
+            label.setWordWrap(True)
+            label.setToolTip(tip)
+            self.readback_labels[key] = label
+            readback_form.addRow(_tipped(text, label), label)
+        self.readback_labels["camera"].setText(self._camera_text())
+        right_layout.addWidget(readback_card)
+
+        self.means_plot = pg.PlotWidget()
+        self.means_plot.setToolTip("Full-frame mean of I and Q for each frame of the last burst.")
+        self.means_plot.addLegend()
+        self.means_plot.setLabel("bottom", "frame")
+        self.means_plot.setLabel("left", "frame mean (10-bit counts)")
+        self.mean_i_curve = self.means_plot.plot([], [], pen="c", symbol="o", symbolSize=4, name="I")
+        self.mean_q_curve = self.means_plot.plot([], [], pen="m", symbol="s", symbolSize=4, name="Q")
+        right_layout.addWidget(self.means_plot, 1)
+
+        image_row = QHBoxLayout()
+        self.image_combo = QComboBox()
+        self.image_combo.addItems(analysis.IMAGE_KINDS)
+        self.image_combo.setToolTip(
+            "Image of the last burst. I / Q: time means. Amplitude / Phase: of the time "
+            "means about the nominal offset 512 (the fixed pattern shows). Beat RMS: "
+            "the AC part with each pixel's time mean removed (the LED beat).")
+        self.image_combo.currentTextChanged.connect(self._show_image)
+        image_row.addWidget(_tipped("Image:", self.image_combo))
+        image_row.addWidget(self.image_combo, 1)
+        right_layout.addLayout(image_row)
+        self.image_view = pg.ImageView(name="LockInImage")
+        self.image_view.setToolTip("The selected image of the last burst (x right, y down).")
+        # pyqtgraph's own buttons: tooltips per the GUI rules.
+        self.image_view.ui.roiBtn.setToolTip(
+            "Show a region of interest on the image and plot its mean (pyqtgraph).")
+        self.image_view.ui.menuBtn.setToolTip(
+            "pyqtgraph's normalization options for the image (display only).")
+        right_layout.addWidget(self.image_view, 2)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(1, 1)
+        self._refresh_expected_beat()
+
+    def _loop_button_text(self):
+        channel = "?" if self.reference_channel is None else self.reference_channel
+        return f"Run reference on ch{channel}"
+
+    def _camera_text(self):
+        identity = getattr(self.camera, "identity", None) or {}
+        if not identity:
+            return "not connected"
+        parts = [str(identity.get(k)) for k in ("model", "sensor") if identity.get(k)]
+        if identity.get("serial"):
+            parts.append(f"SN {identity['serial']}")
+        if identity.get("firmware"):
+            parts.append(f"fw {identity['firmware']}")
+        return ", ".join(parts)
+
+    def _external_summary(self):
+        recording = self.recording_combo.currentText()
+        return (f"{self.input_combo.currentText()}, deviation {self.deviation_spin.value()} %, "
+                f"recording trigger {'off' if recording == RECORDING_OFF else recording}")
+
+    def _led_summary(self):
+        if not self.led_check.isChecked():
+            return "Off"
+        return (f"{self.led_frequency_spin.value():g} Hz, amplitude "
+                f"{self.led_amplitude_spin.value():g} %, offset {self.led_offset_spin.value():g} %")
+
+    def _effective_reference_hz(self):
+        loop = getattr(self.pulse, "loop", None)
+        if self.reference_combo.currentText() == "External" and loop:
+            return loop["frequency_hz"]
+        return self.frequency_spin.value()
+
+    def _refresh_expected_beat(self, *_):
+        beat = self._effective_reference_hz() - self.led_frequency_spin.value()
+        self.expected_beat_label.setText(f"Expected beat f_ref − f_LED: {beat:+.3f} Hz")
+
+    # ------------------------------------------------------------------
+    # settings
+    # ------------------------------------------------------------------
+
+    def get_settings(self) -> LockInSettings:
+        recording = self.recording_combo.currentText()
+        settings = LockInSettings(
+            reference_source=self.reference_combo.currentText(),
+            reference_frequency_hz=self.frequency_spin.value(),
+            n_periods=self.n_periods_spin.value(),
+            blank_periods=self.blank_spin.value(),
+            burst_frames=self.frames_spin.value(),
+            sensitivity=self.sensitivity_spin.value(),
+            coupling=self.coupling_combo.currentText(),
+            expected_deviation_percent=self.deviation_spin.value(),
+            reference_input=self.input_combo.currentText(),
+            recording_trigger=None if recording == RECORDING_OFF else recording,
+            fetch_timeout_s=self.timeout_spin.value(),
+            settle_s=self.settle_spin.value(),
+            led=LedSettings(enabled=self.led_check.isChecked(),
+                            frequency_hz=self.led_frequency_spin.value(),
+                            amplitude_percent=self.led_amplitude_spin.value(),
+                            offset_percent=self.led_offset_spin.value()),
+        )
+        loop = getattr(self.pulse, "loop", None)
+        if settings.external and loop and self.reference_channel in loop.get("channels", ()):
+            # The camera's target is the exact frequency being looped.
+            settings = replace(settings, reference_frequency_hz=loop["frequency_hz"])
+        return settings
+
+    # ------------------------------------------------------------------
+    # experiment lock (MainWindow's experiment_started / _finished)
+    # ------------------------------------------------------------------
+
+    def on_experiment_started(self, name, _magnet_is_swept=False):
+        self._experiment = name or "an experiment"
+        if self.reference_loop_button.isChecked():
+            # An experiment cannot start while the loop holds the Pulse
+            # Streamer; if one did, its sequences have replaced the loop.
+            self._set_loop_button(False)
+            pulse_streamer_use.release(self.pulse, OWNER)
+        self._update_controls()
+
+    def on_experiment_finished(self):
+        self._experiment = None
+        self._update_controls()
+
+    def burst_running(self):
+        return self._thread is not None
+
+    def busy(self):
+        """True while a burst runs (MainWindow's close: not 'finishing')."""
+        return self.burst_running()
+
+    def _blocked_reason(self):
+        if self.camera is None:
+            return "No lock-in camera connected."
+        if self._experiment:
+            return (f"{self._experiment} is running and streams Pulse Streamer "
+                    "sequences: test bursts and the reference are unavailable until it ends.")
+        return None
+
+    def _update_controls(self, *_):
+        blocked = self._blocked_reason()
+        running = self.burst_running()
+        if running:
+            run_button.style_run_button(self.burst_button, run_button.BLOCKED,
+                                        "Taking burst…", BURST_TOOLTIP[run_button.RUNNING])
+        elif blocked:
+            run_button.style_run_button(self.burst_button, run_button.BLOCKED,
+                                        "Test burst", BURST_TOOLTIP[run_button.BLOCKED])
+        else:
+            run_button.style_run_button(self.burst_button, run_button.IDLE,
+                                        "Test burst", BURST_TOOLTIP[run_button.IDLE])
+        loop_possible = (self.pulse is not None and self.reference_channel is not None
+                         and hasattr(self.pulse, "start_reference_loop"))
+        loop_on = self.reference_loop_button.isChecked()
+        self.reference_loop_button.setEnabled(
+            loop_possible and (loop_on or (blocked is None and not running)))
+        if not loop_possible:
+            self.reference_loop_button.setToolTip(
+                "Not available: needs a Pulse Streamer and a \"lockInReference\" entry in "
+                "pulseGenerator.channelNames/channelValues (setupInfo.json).")
+        self.frequency_spin.setEnabled(not loop_on and not running)
+        if blocked and not running:
+            self.status_label.setText(blocked)
+        self._refresh_expected_beat()
+
+    # ------------------------------------------------------------------
+    # reference loop
+    # ------------------------------------------------------------------
+
+    def _set_loop_button(self, checked):
+        self.reference_loop_button.blockSignals(True)
+        self.reference_loop_button.setChecked(checked)
+        self.reference_loop_button.blockSignals(False)
+        self.loop_label.setText(self._loop_text())
+        self._update_controls()
+
+    def _loop_text(self):
+        loop = getattr(self.pulse, "loop", None)
+        if not loop:
+            return "Pulse Streamer reference: off"
+        return (f"Pulse Streamer reference: {loop['frequency_hz']:.4f} Hz "
+                f"(period {loop['period_ns']} ns) on ch{self.reference_channel}")
+
+    def _on_loop_toggled(self, checked):
+        if checked:
+            self.start_reference()
+        else:
+            self.stop_reference()
+
+    def start_reference(self):
+        """Loop the reference square wave on the lock-in reference channel."""
+        blocked = self._blocked_reason()
+        if blocked and self.camera is not None:
+            QMessageBox.warning(self, "Reference not started", blocked)
+            self._set_loop_button(False)
+            return False
+        try:
+            period = reference_period_ns(self.frequency_spin.value())
+            pulse_streamer_use.claim(self.pulse, OWNER)
+            actual = self.pulse.start_reference_loop(frequency_hz(period), self.reference_channel)
+        except Exception as error:
+            LOGGER.error("Starting the lock-in reference failed: %r", error)
+            if not self.burst_running():
+                pulse_streamer_use.release(self.pulse, OWNER)
+            QMessageBox.critical(self, "Reference not started", str(error))
+            self._set_loop_button(False)
+            return False
+        self.status_label.setText(f"Reference running: {actual:.4f} Hz on ch{self.reference_channel}.")
+        self._set_loop_button(True)
+        return True
+
+    def stop_reference(self):
+        """Stop the loop: outputs back to their persistent levels."""
+        try:
+            if getattr(self.pulse, "loop", None):
+                self.pulse.stop_loop()
+        except Exception as error:
+            LOGGER.error("Stopping the lock-in reference failed: %r", error)
+            QMessageBox.critical(self, "Reference not stopped", str(error))
+        if not self.burst_running():
+            pulse_streamer_use.release(self.pulse, OWNER)
+        self.status_label.setText("Reference stopped.")
+        self._set_loop_button(False)
+
+    def _check_loop(self):
+        """The loop can end without this window (a sequence streamed by
+        someone else replaces it): follow it."""
+        if self.reference_loop_button.isChecked() and not getattr(self.pulse, "loop", None):
+            LOGGER.warning("The lock-in reference loop is no longer running")
+            if not self.burst_running():
+                pulse_streamer_use.release(self.pulse, OWNER)
+            self.status_label.setText("Reference loop ended (replaced by another sequence).")
+            self._set_loop_button(False)
+
+    # ------------------------------------------------------------------
+    # burst
+    # ------------------------------------------------------------------
+
+    def start_burst(self):
+        if self.burst_running():
+            return False
+        blocked = self._blocked_reason()
+        if blocked:
+            QMessageBox.warning(self, "Test burst not started", blocked)
+            return False
+        settings = self.get_settings()
+        try:
+            validate(settings)
+        except ValueError as error:
+            QMessageBox.critical(self, "Invalid lock-in settings", str(error))
+            return False
+        try:
+            pulse_streamer_use.claim(self.pulse, OWNER)
+        except pulse_streamer_use.PulseStreamerBusy as error:
+            QMessageBox.warning(self, "Test burst not started", str(error))
+            return False
+        note = ""
+        if settings.external and not getattr(self.pulse, "loop", None):
+            note = (f" No reference is running from this window: the camera waits for a "
+                    f"signal on {settings.reference_input} (timeout "
+                    f"{settings.fetch_timeout_s:g} s).")
+        self.status_label.setText(f"Configuring and taking {settings.burst_frames} frames…{note}")
+        self._thread = QThread()
+        self._worker = BurstWorker(self.camera, settings)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.finished.connect(self._on_burst_finished)
+        self._worker.failed.connect(self._on_burst_failed)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._thread.finished.connect(self._on_thread_finished)
+        self._update_controls()
+        self._thread.start()
+        self.burst_started.emit()
+        return True
+
+    def worker_thread(self):
+        return self._thread
+
+    def request_stop(self):
+        """A burst can't be interrupted; it ends at the latest when the
+        fetch timeout expires (MainWindow's "Stop and Close" waits)."""
+        if self.burst_running():
+            self.status_label.setText("Finishing the burst (it can't be interrupted)…")
+
+    def _on_burst_failed(self, message):
+        self.last_error = message
+        self.status_label.setText(f"Burst failed: {message}")
+        LOGGER.warning("Lock-in test burst failed: %s", message)
+
+    def _on_burst_finished(self, result):
+        self.last_result = result
+        self.last_error = None
+        self._show_result(result)
+
+    def _on_thread_finished(self):
+        thread = self._thread
+        self._thread = None
+        self._worker = None
+        if thread is not None:
+            thread.deleteLater()
+        if not self.reference_loop_button.isChecked():
+            pulse_streamer_use.release(self.pulse, OWNER)
+        self._update_controls()
+        self.burst_ended.emit()
+        if self._close_after_burst:
+            from gui.close_confirmation import close_without_confirmation
+
+            self._close_after_burst = False
+            close_without_confirmation(self)
+
+    # ------------------------------------------------------------------
+    # display
+    # ------------------------------------------------------------------
+
+    def frame_rate_for(self, settings, read_back):
+        """(frames per second, description) for the beat in Hz."""
+        if not settings.external:
+            rate = read_back.get("frame_rate_hz")
+            if isinstance(rate, (int, float)) and rate > 0:
+                return float(rate), "camera FrameRate"
+            f_ref = read_back.get("reference_frequency_hz") or settings.reference_frequency_hz
+            return f_ref / frame_periods(settings), "f_ref / periods per frame"
+        loop = getattr(self.pulse, "loop", None)
+        f_ref = loop["frequency_hz"] if loop else settings.reference_frequency_hz
+        return (f_ref / frame_periods(settings),
+                "nominal: f_ref / periods per frame (frames may be slightly longer; not measured)")
+
+    def _show_result(self, result):
+        burst = result["burst"]
+        settings = result["settings"]
+        rb = result["read_back"]
+        frames = np.arange(len(result["mean_i"]))
+        self.mean_i_curve.setData(frames, result["mean_i"])
+        self.mean_q_curve.setData(frames, result["mean_q"])
+        self.result_labels["burst"].setText(
+            f"{burst.i.shape[0]} × {burst.i.shape[1]} × {burst.i.shape[2]} (I and Q), "
+            f"{burst.acquire_s:.2f} s trigger to data")
+        rate, rate_source = self.frame_rate_for(settings, rb)
+        self.result_labels["frame_rate"].setText(f"{rate:.2f} /s ({rate_source})")
+        beat = result["beat"]
+        if beat is None:
+            self.result_labels["beat"].setText("— (too few frames)")
+        else:
+            text = (f"{beat.cycles_per_frame:+.5f} cycles/frame ≈ {beat.hz(rate):+.3f} Hz, "
+                    f"amplitude {beat.amplitude:.1f} counts")
+            if settings.led.enabled:
+                f_ref = self._effective_reference_hz() if settings.external else (
+                    rb.get("reference_frequency_hz") or settings.reference_frequency_hz)
+                text += f"; expected |f_ref − f_LED| = {abs(f_ref - settings.led.frequency_hz):.3f} Hz"
+            self.result_labels["beat"].setText(text)
+        self.result_labels["i"].setText(analysis.statistics_text("I", result["stats_i"]))
+        self.result_labels["q"].setText(analysis.statistics_text("Q", result["stats_q"]))
+        self._show_read_back(rb)
+        self._show_image()
+        saturated = (result["stats_i"].saturated_fraction_excluding_stuck
+                     + result["stats_q"].saturated_fraction_excluding_stuck)
+        self.status_label.setText(
+            f"Burst done in {burst.acquire_s:.2f} s"
+            + (" — saturated values present: lower the sensitivity." if saturated > 0.001 else "."))
+
+    def _show_read_back(self, rb):
+        limit = rb.get("reference_frequency_kind") == UPPER_LIMIT
+        suffix = " (upper limit, not measured)" if limit else " (exact)"
+
+        def num(value, fmt):
+            return "?" if value is None else fmt.format(value)
+
+        self.readback_labels["reference"].setText(
+            f"{num(rb.get('reference_frequency_hz'), '{:.3f}')} Hz{suffix}")
+        self.readback_labels["frame_rate"].setText(
+            f"{num(rb.get('frame_rate_hz'), '{:.2f}')} /s{suffix}")
+        self.readback_labels["settings"].setText(
+            f"{num(rb.get('n_periods'), '{}')} periods/frame, "
+            f"{num(rb.get('burst_frames'), '{}')} frames, sensitivity "
+            f"{num(rb.get('sensitivity'), '{:g}')}, {rb.get('coupling') or '?'}, "
+            f"{rb.get('reference_source') or '?'}"
+            + (f" on {rb['reference_input']}" if rb.get("reference_input") else ""))
+        temps = rb.get("temperatures_c") or {}
+        self.readback_labels["temperature"].setText(
+            ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items()) or "not readable")
+
+    def _show_image(self, *_):
+        if not self.last_result:
+            return
+        burst = self.last_result["burst"]
+        image = analysis.display_image(self.image_combo.currentText(), burst.i, burst.q)
+        self.image_view.setImage(image.T, autoLevels=True)
+
+    # ------------------------------------------------------------------
+    # closing
+    # ------------------------------------------------------------------
+
+    def close_confirmation(self):
+        facts = []
+        if self.burst_running():
+            facts.append("A test burst is running; the window closes when it ends "
+                         f"(at most the fetch timeout, {self.timeout_spin.value():g} s).")
+        if self.reference_loop_button.isChecked():
+            facts.append(f"The reference on ch{self.reference_channel} stops (outputs back "
+                         "to their levels; magnet relays kept).")
+        if self.led_check.isChecked():
+            facts.append("The LED test generator is switched off.")
+        facts.append("Test bursts are display-only; nothing is saved.")
+        return CloseConfirmation("Close Lock-in Camera", "Close the Lock-in Camera window?",
+                                 facts)
+
+    def confirmed_close_event(self, event):
+        if self.burst_running():
+            self._close_after_burst = True
+            event.ignore()
+            return
+        if self.reference_loop_button.isChecked():
+            self.stop_reference()
+        pulse_streamer_use.release(self.pulse, OWNER)
+        if self.led_check.isChecked() and self.camera is not None:
+            try:
+                self.camera.led_off()
+            except Exception as error:
+                LOGGER.error("LED off on close failed: %r", error)
+        self._loop_timer.stop()
+        super().confirmed_close_event(event)
+
+    def showEvent(self, event):
+        self._loop_timer.start()
+        super().showEvent(event)
