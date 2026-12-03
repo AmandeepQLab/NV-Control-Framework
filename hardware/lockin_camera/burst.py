@@ -19,7 +19,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from hardware.lockin_camera.settings import LockInCameraError
+from hardware.lockin_camera.settings import (
+    RECORDING_TRIGGER_REQUESTED,
+    LockInCameraError,
+)
 
 PART_TYPES = ("I", "Q")
 
@@ -195,3 +198,30 @@ class LockInBurst:
     @property
     def shape(self):
         return self.i.shape
+
+    def metadata(self) -> dict:
+        """Everything but the I/Q arrays, for a saved file or a log.
+
+        recording_trigger (None = off) and recording_trigger_kind ("read
+        back" / "requested") say whether the burst started on an edge of
+        that input (phase-locked to the reference when it carries it) or
+        right after the software trigger. Taken from the read-back; if a
+        driver returned none, the requested value, marked "requested"."""
+        rb = dict(self.read_back)
+        if "recording_trigger" in rb:
+            trigger = rb["recording_trigger"]
+            kind = rb.get("recording_trigger_kind", RECORDING_TRIGGER_REQUESTED)
+        else:
+            trigger = self.settings.get("recording_trigger")
+            kind = RECORDING_TRIGGER_REQUESTED
+        return {
+            "shape": [int(n) for n in self.shape],
+            "acquire_s": self.acquire_s,
+            "frames_discarded": self.frames_discarded,
+            "raw_max": self.raw_max,
+            "recording_trigger": trigger,
+            "recording_trigger_kind": kind,
+            "settings": dict(self.settings),
+            "read_back": rb,
+            "part_layout": dict(self.part_layout),
+        }

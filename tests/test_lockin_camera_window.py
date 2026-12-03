@@ -103,6 +103,7 @@ class WindowTests(unittest.TestCase):
         self.assertIn("+10.000 Hz", w.result_labels["beat"].text())
         self.assertIn("likely defective", w.result_labels["i"].text())
         self.assertIn("(exact)", w.readback_labels["reference"].text())
+        self.assertIn("Internal, recording trigger off", w.readback_labels["settings"].text())
         self.assertIsNone(pulse_streamer_use.owner(self.pulse))  # released after burst
 
     def test_external_without_reference_times_out_with_hint(self):
@@ -126,12 +127,26 @@ class WindowTests(unittest.TestCase):
         self._burst()
         self.assertIsNone(w.last_error)
         self.assertIn("upper limit, not measured", w.readback_labels["reference"].text())
+        self.assertIn("External on FI2, recording trigger off",
+                      w.readback_labels["settings"].text())
         self.assertIn("nominal", w.result_labels["frame_rate"].text())
         self.assertEqual(pulse_streamer_use.owner(self.pulse), OWNER)  # loop still holds it
         w.reference_loop_button.setChecked(False)
         self.assertIsNone(self.pulse.loop)
         self.assertEqual(self.pulse.last_constant, {1: 0, 2: 0, 6: 1, 4: 0})
         self.assertIsNone(pulse_streamer_use.owner(self.pulse))
+
+    def test_recording_trigger_shown_in_settings_line(self):
+        w = self.window
+        w.reference_combo.setCurrentText("External")
+        w.recording_combo.setCurrentText("FI2")
+        w.reference_loop_button.setChecked(True)
+        self._burst()
+        self.assertIsNone(w.last_error)
+        self.assertIn("External on FI2, recording trigger FI2",
+                      w.readback_labels["settings"].text())
+        self.assertEqual(w.last_result["burst"].metadata()["recording_trigger"], "FI2")
+        w.reference_loop_button.setChecked(False)
 
     def test_loop_replaced_elsewhere_is_noticed(self):
         w = self.window

@@ -32,6 +32,35 @@ REFERENCE_INPUTS = ("FI2", "FI3", "RTIO6", "RTIO7")
 # RecordingStart trigger: None = Off (recording starts right after the
 # software FrameStart), else the input whose first rising edge starts it.
 RECORDING_TRIGGER_INPUTS = (None, "FI2", "FI3", "RTIO6", "RTIO7")
+# How the recording trigger in a read-back dict is known
+# ("recording_trigger_kind"): read from the camera's TriggerMode /
+# TriggerSource[RecordingStart], or only the value that was requested,
+# because the camera's could not be read.
+RECORDING_TRIGGER_READ_BACK = "read back"
+RECORDING_TRIGGER_REQUESTED = "requested"
+
+
+def recording_trigger_text(read_back: dict) -> str:
+    """"recording trigger FI2" / "recording trigger off", with
+    " (requested)" when the camera's value could not be read back.
+    Whether a burst started on a reference edge (phase-locked) or right
+    after the software trigger."""
+    rb = read_back or {}
+    if "recording_trigger" not in rb:
+        return "recording trigger ?"
+    text = f"recording trigger {rb.get('recording_trigger') or 'off'}"
+    if rb.get("recording_trigger_kind") == RECORDING_TRIGGER_REQUESTED:
+        text += " (requested)"
+    return text
+
+
+def reference_text(read_back: dict) -> str:
+    """"External on FI2" / "Internal" from a read-back dict."""
+    rb = read_back or {}
+    text = str(rb.get("reference_source") or "?")
+    if rb.get("reference_input"):
+        text += f" on {rb['reference_input']}"
+    return text
 
 
 class LockInCameraError(RuntimeError):

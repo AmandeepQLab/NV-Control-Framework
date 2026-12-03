@@ -9,7 +9,10 @@ from framework import lockin_analysis as analysis
 from hardware.lockin_camera import burst as burst_module
 from hardware.lockin_camera.burst import PartInfo
 from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT
-from hardware.lockin_camera.settings import LockInSettings, LockInTimeout, frame_periods
+from hardware.lockin_camera.settings import (
+    RECORDING_TRIGGER_READ_BACK, RECORDING_TRIGGER_REQUESTED, LockInSettings, LockInTimeout,
+    frame_periods, recording_trigger_text,
+)
 from hardware.lockin_camera.sim_lockin_camera import SimLockInCamera
 from hardware.pulse_streamer.sim_pulse_streamer import SimPulseStreamer
 
@@ -65,6 +68,38 @@ class SimLockInCameraTests(unittest.TestCase):
         burst = camera.acquire_burst()
         beat = analysis.fit_beat(*analysis.frame_means(burst.i, burst.q))
         self.assertAlmostEqual(abs(beat.hz(actual / frame_periods(settings))), 50.0, places=1)
+
+    def test_recording_trigger_in_log_line_read_back_and_burst_metadata(self):
+        camera, pulse = _camera()
+        actual = pulse.start_reference_loop(10_025.0, 4)
+        settings = _led_settings(reference_source="External", reference_frequency_hz=actual,
+                                 recording_trigger="FI2")
+        with self.assertLogs("hardware.lockin_camera.sim_lockin_camera", "INFO") as logs:
+            rb = camera.configure(settings)
+        self.assertIn("External on FI2, recording trigger FI2", logs.output[-1])
+        self.assertEqual(rb["recording_trigger"], "FI2")
+        self.assertEqual(rb["recording_trigger_kind"], RECORDING_TRIGGER_READ_BACK)
+        meta = camera.acquire_burst().metadata()
+        self.assertEqual((meta["recording_trigger"], meta["recording_trigger_kind"]),
+                         ("FI2", RECORDING_TRIGGER_READ_BACK))
+
+        with self.assertLogs("hardware.lockin_camera.sim_lockin_camera", "INFO") as logs:
+            camera.configure(_led_settings())
+        self.assertIn("Internal, recording trigger off", logs.output[-1])
+        meta = camera.acquire_burst().metadata()
+        self.assertIsNone(meta["recording_trigger"])
+
+    def test_burst_metadata_without_read_back_marks_the_request(self):
+        burst = burst_module.LockInBurst(i=np.zeros((2, 3, 4), np.uint16),
+                                         q=np.zeros((2, 3, 4), np.uint16),
+                                         settings={"recording_trigger": "FI2"})
+        meta = burst.metadata()
+        self.assertEqual((meta["recording_trigger"], meta["recording_trigger_kind"]),
+                         ("FI2", RECORDING_TRIGGER_REQUESTED))
+        self.assertEqual(recording_trigger_text(meta), "recording trigger FI2 (requested)")
+        self.assertEqual(recording_trigger_text({"recording_trigger": None,
+                                                 "recording_trigger_kind": "read back"}),
+                         "recording trigger off")
 
     def test_loop_on_another_channel_is_no_reference(self):
         camera, pulse = _camera()

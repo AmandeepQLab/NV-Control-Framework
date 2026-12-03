@@ -37,7 +37,7 @@ from hardware.lockin_camera.heliCam_c4 import UPPER_LIMIT
 from hardware.lockin_camera.settings import (
     BURST_FRAMES_MAX, BURST_FRAMES_MIN, COUPLINGS, REFERENCE_INPUTS,
     REFERENCE_MAX_HZ, REFERENCE_SOURCES, LedSettings, LockInSettings,
-    frame_periods, validate,
+    frame_periods, recording_trigger_text, reference_text, validate,
 )
 from hardware.pulse_streamer.loop_sequence import frequency_hz, reference_period_ns
 
@@ -341,7 +341,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 ("frame_rate", "Frame rate:", "The camera's FrameRate; an upper limit with "
                                               "an External reference, as above."),
                 ("settings", "Settings:", "Periods per frame, frames per burst, "
-                                          "sensitivity and coupling as the camera reports them."),
+                                          "sensitivity, coupling, reference source and input, "
+                                          "and the recording trigger as the camera reports "
+                                          "them. Recording trigger on an input: the burst "
+                                          "starts on that input's first rising edge "
+                                          "(phase-locked when it carries the reference); "
+                                          "off: right after the software trigger. "
+                                          "\"(requested)\": the camera's value could not be "
+                                          "read, the requested one is shown."),
                 ("temperature", "Temperature:", "DeviceTemperature per location (the fixed "
                                                 "pattern depends on it)."),
                 ("camera", "Camera:", "Model, sensor, serial and firmware.")):
@@ -721,8 +728,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             f"{num(rb.get('n_periods'), '{}')} periods/frame, "
             f"{num(rb.get('burst_frames'), '{}')} frames, sensitivity "
             f"{num(rb.get('sensitivity'), '{:g}')}, {rb.get('coupling') or '?'}, "
-            f"{rb.get('reference_source') or '?'}"
-            + (f" on {rb['reference_input']}" if rb.get("reference_input") else ""))
+            f"{reference_text(rb)}, {recording_trigger_text(rb)}")
         temps = rb.get("temperatures_c") or {}
         self.readback_labels["temperature"].setText(
             ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items()) or "not readable")

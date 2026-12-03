@@ -44,7 +44,11 @@ from hardware.lockin_camera.settings import (
     LockInCameraError,
     LockInSettings,
     LockInTimeout,
+    RECORDING_TRIGGER_READ_BACK,
+    RECORDING_TRIGGER_REQUESTED,
     no_reference_message,
+    recording_trigger_text,
+    reference_text,
     validate,
 )
 
@@ -267,11 +271,7 @@ class HeliCamC4:
             if settings.settle_s > 0:
                 time.sleep(settings.settle_s)
             self.read_back = self._read_back(nm, settings)
-            LOGGER.info("Lock-in camera: %s reference %g Hz, %d periods/frame, %d frames, "
-                        "sensitivity %g, %s; read back: %s", settings.reference_source,
-                        settings.reference_frequency_hz, settings.n_periods,
-                        settings.burst_frames, settings.sensitivity, settings.coupling,
-                        read_back_text(self.read_back))
+            LOGGER.info("%s", configured_text(settings, self.read_back))
             return dict(self.read_back)
 
     def _enable_part_chunks(self, put):
@@ -336,14 +336,45 @@ class HeliCamC4:
             "reference_source": value("LockInReferenceSourceType"),
             "reference_input": value("LockInReferenceSourceSignal") if settings.external else None,
             "expected_deviation_percent": value("LockInExpectedFrequencyDeviation"),
-            "recording_trigger": settings.recording_trigger,
             "temperatures_c": self._temperatures(nm),
         }
+        rb["recording_trigger"], rb["recording_trigger_kind"] = \
+            self._read_recording_trigger(nm, settings.recording_trigger)
         if settings.external and rb["reference_frequency_hz"] is not None:
             LOGGER.debug("External reference: LockInActualReferenceFrequency %.1f Hz "
                          "is an upper limit (target x (1 + deviation)), not a measurement",
                          rb["reference_frequency_hz"])
         return rb
+
+    @staticmethod
+    def _read_recording_trigger(nm, requested):
+        """(input or None for Off, kind) of the RecordingStart trigger as the
+        camera reports it (TriggerMode / TriggerSource with TriggerSelector
+        RecordingStart). If it can't be read: (requested, "requested"). A
+        read-back that differs from the request is a warning. Leaves
+        TriggerSelector at FrameStart, as configure() did."""
+        try:
+            nm.TriggerSelector.value = "RecordingStart"
+            mode = str(nm.TriggerMode.value).strip()
+            if mode == "Off":
+                value = None
+            elif mode == "On":
+                value = str(nm.TriggerSource.value).strip()
+            else:
+                raise ValueError(f"TriggerMode {mode!r}")
+        except Exception as error:
+            LOGGER.warning("Lock-in camera: recording trigger not readable (%r); "
+                           "recording the requested value (%s)", error, requested or "off")
+            return requested, RECORDING_TRIGGER_REQUESTED
+        finally:
+            try:
+                nm.TriggerSelector.value = "FrameStart"
+            except Exception as error:
+                LOGGER.debug("TriggerSelector back to FrameStart failed: %r", error)
+        if value != requested:
+            LOGGER.warning("Lock-in camera: recording trigger reads %s, %s was requested",
+                           value or "off", requested or "off")
+        return value, RECORDING_TRIGGER_READ_BACK
 
     def _temperatures(self, nm):
         temps = {}
@@ -511,6 +542,14 @@ class HeliCamC4:
             LOGGER.debug("Lock-in camera closed")
 
 
+def configured_text(settings: LockInSettings, rb: dict) -> str:
+    """The INFO line logged on every configure (driver and simulator)."""
+    return (f"Lock-in camera: {settings.reference_source} reference "
+            f"{settings.reference_frequency_hz:g} Hz, {settings.n_periods} periods/frame, "
+            f"{settings.burst_frames} frames, sensitivity {settings.sensitivity:g}, "
+            f"{settings.coupling}; read back: {read_back_text(rb)}")
+
+
 def read_back_text(rb: dict) -> str:
     """One line for logs: values, with External-mode limits marked."""
     if not rb:
@@ -524,7 +563,8 @@ def read_back_text(rb: dict) -> str:
             f"{' (upper limit)' if limit else ''}, frame rate "
             f"{num(rb.get('frame_rate_hz'), '{:.1f}')}/s{' (upper limit)' if limit else ''}, "
             f"NP {num(rb.get('n_periods'))}, frames {num(rb.get('burst_frames'))}, "
-            f"sensitivity {num(rb.get('sensitivity'))}, {rb.get('coupling') or '?'}")
+            f"sensitivity {num(rb.get('sensitivity'))}, {rb.get('coupling') or '?'}, "
+            f"{reference_text(rb)}, {recording_trigger_text(rb)}")
     temps = rb.get("temperatures_c") or {}
     if temps:
         text += ", " + ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items())

@@ -27,18 +27,22 @@ from hardware.lockin_camera.burst import (
     INTERLEAVED, OTHER, PLANAR, SOURCE_ASSUMED, SOURCE_CHUNK, part_layout_text,
 )
 from hardware.lockin_camera.settings import (
+    RECORDING_TRIGGER_READ_BACK, RECORDING_TRIGGER_REQUESTED,
     LedSettings, LockInCameraError, LockInSettings, LockInTimeout,
     frame_rate_problem, validate,
 )
 
 
 class Node:
-    def __init__(self, log, name, value=None, fail_writes=None):
+    def __init__(self, log, name, value=None, fail_writes=None, fail_reads=None):
         self._log, self._name, self._value = log, name, value
         self._fail_writes = fail_writes if fail_writes is not None else {}
+        self._fail_reads = fail_reads if fail_reads is not None else {}
 
     @property
     def value(self):
+        if self._name in self._fail_reads:
+            raise self._fail_reads[self._name]
         if isinstance(self._value, Exception):
             raise self._value
         return self._value
@@ -86,6 +90,8 @@ class FakeNodeMap:
     }
 
     CHUNK_NODES = ("ChunkPartCount", "ChunkPartType", "ChunkPartFrameNo")
+    # One value per TriggerSelector entry, as on the camera.
+    SELECTED_NODES = ("TriggerMode", "TriggerSource")
 
     def __init__(self):
         object.__setattr__(self, "log", [])
@@ -94,13 +100,21 @@ class FakeNodeMap:
         object.__setattr__(self, "chunk_parts", None)
         object.__setattr__(self, "chunk_part_count", None)
         object.__setattr__(self, "fail_writes", {})
+        object.__setattr__(self, "fail_reads", {})
 
     def __getattr__(self, name):
         nodes = object.__getattribute__(self, "nodes")
         if name in self.CHUNK_NODES:
             return ChunkNode(self, name)
+        if name in self.SELECTED_NODES:
+            selector = nodes["TriggerSelector"].value if "TriggerSelector" in nodes else None
+            key = f"{name}[{selector}]"
+            if key not in nodes:
+                nodes[key] = Node(self.log, name, None, self.fail_writes, self.fail_reads)
+            return nodes[key]
         if name not in nodes:
-            nodes[name] = Node(self.log, name, self.READ.get(name), self.fail_writes)
+            nodes[name] = Node(self.log, name, self.READ.get(name), self.fail_writes,
+                               self.fail_reads)
             if name == "DeviceTemperatureSelector":
                 nodes[name].entries = [SimpleNamespace(symbolic="Mainboard"),
                                        SimpleNamespace(symbolic="Optic")]
@@ -303,6 +317,72 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(rb["reference_frequency_kind"], UPPER_LIMIT)
         self.assertEqual(rb["frame_rate_kind"], UPPER_LIMIT)
         self.assertIn("upper limit", read_back_text(rb))
+
+    def test_recording_trigger_read_back_in_log_line_and_dict(self):
+        """The configure INFO line and the read-back name the reference input
+        and the recording trigger, read from TriggerMode/TriggerSource with
+        TriggerSelector RecordingStart; the selector ends at FrameStart."""
+        driver, _, camera = self._driver()
+        driver.connect()
+        settings = LockInSettings(reference_source="External", settle_s=0,
+                                  recording_trigger="FI2")
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "INFO") as logs:
+            rb = driver.configure(settings)
+        self.assertEqual(rb["recording_trigger"], "FI2")
+        self.assertEqual(rb["recording_trigger_kind"], RECORDING_TRIGGER_READ_BACK)
+        self.assertEqual(camera.node_map.TriggerSelector.value, "FrameStart")
+        line = [r.getMessage() for r in logs.records if r.levelname == "INFO"][-1]
+        self.assertIn("External on FI2, recording trigger FI2", line)
+        self.assertNotIn("(requested)", line)
+
+        rb = driver.configure(LockInSettings(settle_s=0))
+        self.assertIsNone(rb["recording_trigger"])
+        self.assertEqual(rb["recording_trigger_kind"], RECORDING_TRIGGER_READ_BACK)
+        self.assertIn("Internal, recording trigger off", read_back_text(rb))
+
+    def test_recording_trigger_unreadable_shows_requested(self):
+        driver, _, camera = self._driver()
+        driver.connect()
+        camera.node_map.fail_reads["TriggerMode"] = RuntimeError("not readable")
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "INFO") as logs:
+            rb = driver.configure(LockInSettings(reference_source="External", settle_s=0,
+                                                 recording_trigger="FI2"))
+        self.assertEqual(rb["recording_trigger"], "FI2")
+        self.assertEqual(rb["recording_trigger_kind"], RECORDING_TRIGGER_REQUESTED)
+        self.assertIn("recording trigger FI2 (requested)", read_back_text(rb))
+        self.assertTrue(any("not readable" in r.getMessage() for r in logs.records
+                            if r.levelname == "WARNING"))
+        self.assertTrue(any("recording trigger FI2 (requested)" in r.getMessage()
+                            for r in logs.records if r.levelname == "INFO"))
+
+    def test_recording_trigger_differs_from_request_is_a_warning(self):
+        """The read-back value is recorded, not the request, and a mismatch
+        is a warning."""
+        driver, _, camera = self._driver()
+        driver.connect()
+        driver.configure(LockInSettings(settle_s=0, recording_trigger="FI2"))
+        nm = camera.node_map
+        nm.TriggerSelector.value = "RecordingStart"
+        nm.TriggerSource.value = "FI3"            # what the camera now reports
+        nm.TriggerSelector.value = "FrameStart"
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "WARNING") as logs:
+            value, kind = driver._read_recording_trigger(nm, "FI2")
+        self.assertEqual((value, kind), ("FI3", RECORDING_TRIGGER_READ_BACK))
+        self.assertIn("reads FI3, FI2 was requested", logs.output[0])
+        self.assertEqual(nm.TriggerSelector.value, "FrameStart")
+
+    def test_burst_metadata_records_the_recording_trigger(self):
+        frames = 6
+        i10, q10, raw_i, raw_q = self._raw_burst(frames, 4, 5)
+        parts, chunks = multipart(raw_i, raw_q)
+        driver, _ = self._burst(parts, chunks, frames=frames, recording_trigger="FI3")
+        meta = driver.acquire_burst().metadata()
+        self.assertEqual(meta["recording_trigger"], "FI3")
+        self.assertEqual(meta["recording_trigger_kind"], RECORDING_TRIGGER_READ_BACK)
+        self.assertEqual(meta["read_back"]["recording_trigger"], "FI3")
+        self.assertEqual(meta["settings"]["recording_trigger"], "FI3")
+        self.assertEqual(meta["shape"], [frames, 4, 5])
+        self.assertNotIn("i", meta)
 
     def test_invalid_settings_refused_before_any_write(self):
         driver, _, camera = self._driver()

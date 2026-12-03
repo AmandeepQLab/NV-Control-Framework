@@ -31,10 +31,11 @@ import time
 import numpy as np
 
 from hardware.lockin_camera.burst import LockInBurst, assemble_iq, planar_part_info
-from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT
+from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT, configured_text
 from hardware.lockin_camera.settings import (
     FULL_SCALE,
     HALF_SCALE,
+    RECORDING_TRIGGER_READ_BACK,
     LedSettings,
     LockInCameraError,
     LockInSettings,
@@ -128,9 +129,12 @@ class SimLockInCamera:
                 "reference_source": settings.reference_source,
                 "reference_input": settings.reference_input if settings.external else None,
                 "expected_deviation_percent": settings.expected_deviation_percent,
+                # As the simulated camera reports it: what was written.
                 "recording_trigger": settings.recording_trigger,
+                "recording_trigger_kind": RECORDING_TRIGGER_READ_BACK,
                 "temperatures_c": {"Mainboard": 41.0, "Optic": 35.0},
             }
+            LOGGER.info("%s", configured_text(settings, self.read_back))
             return dict(self.read_back)
 
     def read_temperatures(self):
