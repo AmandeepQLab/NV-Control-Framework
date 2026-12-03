@@ -39,6 +39,11 @@ os.environ["NV_CONTROL_CAMERA_DIAGNOSTICS_LOG"] = str(_TEST_LOG_DIR / "camera_di
 # pytest_sessionfinish fails the run if anything was recorded. Writes made
 # by C libraries (h5py) or by app subprocesses don't pass through Python's
 # open(); those rely on the routing above.
+# Python's own byte-code cache is not counted: importing data/data_manager.py
+# after its source changed (e.g. a git checkout) rewrites
+# data/__pycache__/data_manager.cpython-*.pyc via a temporary
+# "<name>.pyc.<id>" file, which is not a test writing data.
+import re  # noqa: E402
 import sys  # noqa: E402
 
 _REPO_DIR = TESTS_DIR.parent
@@ -46,6 +51,15 @@ _DATA_DIR = os.path.normcase(str(_REPO_DIR / "data"))
 _LOGS_DIR = os.path.normcase(str(_REPO_DIR / "logs"))
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 GUARDED_WRITES = []
+_PYC_NAME = re.compile(r"\.pyc(\.\d+)?$")
+
+
+def is_bytecode_cache(path):
+    """True for Python's byte-code cache: anything in a __pycache__ folder
+    (including the folder itself), a .pyc file, or the temporary
+    "<name>.pyc.<id>" file Python writes before renaming it."""
+    parts = pathlib.PurePath(path).parts
+    return "__pycache__" in parts or bool(_PYC_NAME.search(parts[-1] if parts else ""))
 
 
 def guarded_write(event, args):
@@ -67,6 +81,8 @@ def guarded_write(event, args):
     try:
         full = os.path.normcase(os.path.abspath(os.fsdecode(path)))
     except Exception:
+        return None
+    if is_bytecode_cache(full):
         return None
     if full.startswith(_DATA_DIR + os.sep):
         return full

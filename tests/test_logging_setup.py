@@ -544,6 +544,27 @@ class WriteGuardTests(unittest.TestCase):
         self.assertIsNotNone(guarded("open", (str(REPO / "logs" / "a.log"), "a", 0)))
         self.assertIsNone(guarded("open", (os.path.join(tempfile.gettempdir(), "x"), "w", 0)))
 
+    def test_bytecode_cache_is_ignored(self):
+        # Python rewriting data/__pycache__ after a source change is not a
+        # test writing data; everything else in data/ and logs/ still counts.
+        guarded = self.conftest.guarded_write
+        cache = REPO / "data" / "__pycache__"
+        self.assertIsNone(guarded("os.mkdir", (str(cache), 0o777, -1)))
+        for name in ("data_manager.cpython-314.pyc",
+                     "data_manager.cpython-314.pyc.2243817092720"):
+            self.assertIsNone(guarded("open", (str(cache / name), None,
+                                               os.O_WRONLY | os.O_CREAT)))
+        self.assertIsNone(guarded("open", (str(REPO / "data" / "old.pyc"), "wb", 0)))
+        self.assertIsNone(guarded("open", (str(REPO / "logs" / "__pycache__" / "m.pyc"), "wb", 0)))
+        # Still strict for everything else, including look-alike names.
+        for path in (REPO / "data" / "data_manager.py",
+                     REPO / "data" / "pycache.csv",
+                     REPO / "data" / "x.pyc.csv",
+                     REPO / "data" / "__pycache__x" / "y.h5",
+                     REPO / "logs" / "run.pyc.log"):
+            self.assertIsNotNone(guarded("open", (str(path), "w", 0)), path)
+        self.assertIsNotNone(guarded("os.mkdir", (str(REPO / "data" / "run_001"), 0o777, -1)))
+
     def test_hook_records_a_real_attempt(self):
         # A folder that does not exist: open() fails, nothing is created,
         # but the audit event fires first.
