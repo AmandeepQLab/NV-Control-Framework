@@ -8,7 +8,12 @@ found commissioning SN 145066 on setup-2 (2026-12-03):
   DIAPHUS_GENTL64_FILE), never every producer on GENICAM_GENTL64_PATH
   (which also lists the Andor's BitFlow grabber).
 - Native frame 512 x 542 (Width x Height): arrays [frame, 542, 512].
-- I and Q are Mono16 components converted with "% 2**15 // 4" to 10 bit.
+- A burst arrives as ONE multi-part buffer with 2 x N_frames Mono16 parts
+  (one per channel and frame), not 2 parts. Each part's channel and frame
+  number are read from the chunk data (ChunkPartType, ChunkPartFrameNo,
+  enabled in configure()) and the parts ordered by them; see
+  hardware/lockin_camera/burst.py::assemble_iq(). Values are converted with
+  "% 2**15 // 4" to 10 bit.
 - With an External reference, LockInActualReferenceFrequency and FrameRate
   return target x (1 + deviation), NOT measured values: they can't confirm
   that a reference is present. They are reported as upper limits. Without a
@@ -28,7 +33,12 @@ import time
 
 import numpy as np
 
-from hardware.lockin_camera.burst import LockInBurst, to_10bit
+from hardware.lockin_camera.burst import (
+    LockInBurst,
+    PartInfo,
+    assemble_iq,
+    part_layout_text,
+)
 from hardware.lockin_camera.settings import (
     LedSettings,
     LockInCameraError,
@@ -94,6 +104,8 @@ class HeliCamC4:
         self.identity = {}
         self.settings = None          # the last LockInSettings written
         self.read_back = {}
+        # Why part chunk data couldn't be enabled (None: enabled).
+        self.part_chunks_problem = None
         self.close_problems = []
         self.closed = False
 
@@ -248,6 +260,7 @@ class HeliCamC4:
             if settings.external:
                 put("LockInReferenceFrequencyScaler", "Off")
                 put("LockInReferenceSourceSignal", settings.reference_input)
+            self._enable_part_chunks(put)
             self._apply_led(nm, settings.led)
             LOGGER.debug("Lock-in camera configured: %s", writes)
             self.settings = settings
@@ -260,6 +273,47 @@ class HeliCamC4:
                         settings.burst_frames, settings.sensitivity, settings.coupling,
                         read_back_text(self.read_back))
             return dict(self.read_back)
+
+    def _enable_part_chunks(self, put):
+        """Have every buffer carry each part's channel and frame number
+        (ChunkPartType, ChunkPartFrameNo) and the part count. Not writable
+        during acquisition, so done here. A failure is a warning: bursts then
+        fall back to the Heliotis example layout, labelled as assumed."""
+        try:
+            put("ChunkModeActive", True)
+            for selector in ("PartCount", "PartType", "PartFrameNo"):
+                put("ChunkSelector", selector)
+                put("ChunkEnable", True)
+        except Exception as error:
+            self.part_chunks_problem = f"chunk data could not be enabled: {error!r}"
+            LOGGER.warning("Lock-in camera: %s; the I/Q order of burst parts will be "
+                           "assumed, not read", self.part_chunks_problem)
+        else:
+            self.part_chunks_problem = None
+
+    @staticmethod
+    def _part_info(nm, count):
+        """(list of PartInfo, None) from the fetched buffer's chunk data, or
+        (None, reason) if it can't be read. Must be called while the buffer
+        is held (inside fetch()). Raises LockInCameraError if the chunk data
+        reports a different part count than the buffer has."""
+        try:
+            reported = int(nm.ChunkPartCount.value)
+        except Exception:
+            reported = None
+        if reported is not None and reported != count:
+            raise LockInCameraError(
+                f"Lock-in burst: the buffer has {count} parts but its chunk data "
+                f"reports {reported} (ChunkPartCount)")
+        infos = []
+        try:
+            for index in range(count):
+                nm.ChunkPartSelector.value = index
+                infos.append(PartInfo(str(nm.ChunkPartType.value).strip(),
+                                      int(nm.ChunkPartFrameNo.value)))
+        except Exception as error:
+            return None, f"part {len(infos)} metadata not readable: {error!r}"
+        return infos, None
 
     def _read_back(self, nm, settings):
         def value(name):
@@ -378,7 +432,10 @@ class HeliCamC4:
                 nm.TriggerSoftware.execute()
                 try:
                     with self._camera.fetch(timeout=timeout_s) as buffer:
-                        raw = [np.array(c.data, copy=True) for c in buffer.payload.components]
+                        components = list(buffer.payload.components)
+                        raw = [None if c is None else np.array(c.data, copy=True)
+                               for c in components]
+                        part_info, missing = self._part_info(nm, len(raw))
                 except Exception as error:
                     if _is_timeout(error):
                         message = no_reference_message(settings, timeout_s)
@@ -392,18 +449,24 @@ class HeliCamC4:
                     LOGGER.error("Lock-in camera stop after a burst failed: %r", error)
                 self._acquiring = False
             elapsed = time.perf_counter() - started
-            if len(raw) != 2:
-                raise LockInCameraError(f"Expected 2 components (I, Q), got {len(raw)}")
-            raw_max = int(max(int(r.max()) for r in raw)) if raw[0].size else None
-            i = to_10bit(raw[0]).astype(np.uint16).reshape(shape)
-            q = to_10bit(raw[1]).astype(np.uint16).reshape(shape)
+            if part_info is None:
+                LOGGER.warning("Lock-in burst: no part metadata (%s); I/Q order assumed "
+                               "from the Heliotis examples, not read",
+                               missing if not self.part_chunks_problem
+                               else self.part_chunks_problem)
+            try:
+                i, q, layout, raw_max = assemble_iq(raw, *shape, part_info=part_info)
+            except LockInCameraError as error:
+                LOGGER.error("%s", error)
+                raise
+            LOGGER.debug("Lock-in burst parts: %s", part_layout_text(layout))
             discard = discard_frames_for(self.identity.get("firmware"))
             if discard:
                 i, q = i[discard:], q[discard:]
             LOGGER.debug("Lock-in burst %s in %.3f s", i.shape, elapsed)
             return LockInBurst(i=i, q=q, acquire_s=elapsed, frames_discarded=discard,
                                settings=settings.to_dict(), read_back=dict(self.read_back),
-                               raw_max=raw_max)
+                               raw_max=raw_max, part_layout=layout)
 
     # ---------------------------------------------------------------
     # release

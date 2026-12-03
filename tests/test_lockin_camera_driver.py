@@ -5,6 +5,11 @@ write order (internal and external), refusal before writing, read-back
 labelling (External values are upper limits), the burst conversion and
 shape, the "no reference on FI2?" timeout, LED control and an idempotent
 close that runs every step.
+
+Bursts: the fake camera delivers what the real one does (rig, 2026-12-03):
+ONE multi-part buffer with 2 x N_frames Mono16 parts of Height x Width, and
+per-part chunk metadata (ChunkPartCount, and ChunkPartType /
+ChunkPartFrameNo for the part selected by ChunkPartSelector).
 """
 
 import os
@@ -18,6 +23,9 @@ import numpy as np
 from hardware.lockin_camera.heliCam_c4 import (
     EXACT, UPPER_LIMIT, HeliCamC4, discard_frames_for, read_back_text,
 )
+from hardware.lockin_camera.burst import (
+    INTERLEAVED, OTHER, PLANAR, SOURCE_ASSUMED, SOURCE_CHUNK, part_layout_text,
+)
 from hardware.lockin_camera.settings import (
     LedSettings, LockInCameraError, LockInSettings, LockInTimeout,
     frame_rate_problem, validate,
@@ -25,8 +33,9 @@ from hardware.lockin_camera.settings import (
 
 
 class Node:
-    def __init__(self, log, name, value=None):
+    def __init__(self, log, name, value=None, fail_writes=None):
         self._log, self._name, self._value = log, name, value
+        self._fail_writes = fail_writes if fail_writes is not None else {}
 
     @property
     def value(self):
@@ -36,11 +45,34 @@ class Node:
 
     @value.setter
     def value(self, value):
+        if self._name in self._fail_writes:
+            raise self._fail_writes[self._name]
         self._log.append((self._name, value))
         self._value = value
 
     def execute(self):
         self._log.append((self._name, "execute"))
+
+
+class ChunkNode:
+    """ChunkPartCount / ChunkPartType / ChunkPartFrameNo of the buffer the
+    fake camera is delivering; readable only while it is held, like the
+    chunk adapter's nodes."""
+
+    def __init__(self, node_map, name):
+        self._node_map, self._name = node_map, name
+
+    @property
+    def value(self):
+        parts = self._node_map.chunk_parts
+        if parts is None:
+            raise RuntimeError(f"{self._name}: chunk data not available")
+        if self._name == "ChunkPartCount":
+            if self._node_map.chunk_part_count is not None:
+                return self._node_map.chunk_part_count
+            return len(parts)
+        kind, frame = parts[self._node_map.ChunkPartSelector.value]
+        return kind if self._name == "ChunkPartType" else frame
 
 
 class FakeNodeMap:
@@ -53,14 +85,22 @@ class FakeNodeMap:
         "DeviceTemperature": 40.5,
     }
 
+    CHUNK_NODES = ("ChunkPartCount", "ChunkPartType", "ChunkPartFrameNo")
+
     def __init__(self):
         object.__setattr__(self, "log", [])
         object.__setattr__(self, "nodes", {})
+        # [(kind, frame)] per part while a buffer is held; None otherwise.
+        object.__setattr__(self, "chunk_parts", None)
+        object.__setattr__(self, "chunk_part_count", None)
+        object.__setattr__(self, "fail_writes", {})
 
     def __getattr__(self, name):
         nodes = object.__getattribute__(self, "nodes")
+        if name in self.CHUNK_NODES:
+            return ChunkNode(self, name)
         if name not in nodes:
-            nodes[name] = Node(self.log, name, self.READ.get(name))
+            nodes[name] = Node(self.log, name, self.READ.get(name), self.fail_writes)
             if name == "DeviceTemperatureSelector":
                 nodes[name].entries = [SimpleNamespace(symbolic="Mainboard"),
                                        SimpleNamespace(symbolic="Optic")]
@@ -77,12 +117,28 @@ class FakeTimeout(Exception):
 FakeTimeout.__name__ = "TimeoutException"
 
 
+def multipart(i_raw, q_raw, order="planar", first_frame=0):
+    """The real camera's buffer for raw I and Q [frame, y, x]: one 2-D part
+    per channel and frame, plus each part's (ChunkPartType, ChunkPartFrameNo).
+    order: "planar" (all I, then all Q: what the rig delivered),
+    "interleaved" (I, Q per frame) or "shuffled" (a fixed permutation)."""
+    entries = [("I", n) for n in range(len(i_raw))] + [("Q", n) for n in range(len(q_raw))]
+    if order == "interleaved":
+        entries = [(kind, n) for n in range(len(i_raw)) for kind in ("I", "Q")]
+    elif order == "shuffled":
+        entries = [entries[k] for k in np.random.default_rng(7).permutation(len(entries))]
+    parts = [(i_raw if kind == "I" else q_raw)[n] for kind, n in entries]
+    return parts, [(kind, n + first_frame) for kind, n in entries]
+
+
 class FakeCamera:
-    def __init__(self, components=None, timeout=False):
+    def __init__(self, components=None, timeout=False, chunks=None):
         self.node_map = FakeNodeMap()
         self.remote_device = SimpleNamespace(node_map=self.node_map)
         self.calls = []
         self.components = components
+        # Per-part (kind, frame) chunk metadata, or None: no chunk data.
+        self.chunks = chunks
         self.timeout = timeout
         self.fail = {}
 
@@ -105,8 +161,13 @@ class FakeCamera:
         self.calls.append(("fetch", timeout))
         if self.timeout:
             raise FakeTimeout("timed out")
-        yield SimpleNamespace(payload=SimpleNamespace(
-            components=[SimpleNamespace(data=c) for c in self.components]))
+        self.node_map.chunk_parts = self.chunks
+        try:
+            yield SimpleNamespace(payload=SimpleNamespace(
+                components=[None if c is None else SimpleNamespace(data=c)
+                            for c in self.components]))
+        finally:
+            self.node_map.chunk_parts = None  # buffer requeued: chunks gone
 
 
 class FakeHarvester:
@@ -254,23 +315,159 @@ class DriverTests(unittest.TestCase):
                 driver.configure(bad)
         self.assertEqual(camera.node_map.log, [])
 
-    def test_burst_conversion_and_shape(self):
-        frames, height, width = 6, 4, 5
-        values = np.arange(frames * height * width, dtype=np.uint16)
-        raw_i = values * 4 + 2**15        # a high flag bit: removed by % 2**15
-        raw_q = (1023 - values % 1024) * 4 + 3
-        camera = FakeCamera(components=[raw_i, raw_q])
+    # --- bursts: the real camera's multi-part buffer -------------------
+
+    @staticmethod
+    def _raw_burst(frames, height, width):
+        """Raw Mono16 I and Q whose 10-bit values encode (channel, frame), so
+        a wrong part order shows up: I = frame, Q = 500 + frame, plus a
+        per-pixel ramp; I also carries the high flag bit (removed by
+        % 2**15)."""
+        ramp = (np.arange(height * width) % 7).reshape(height, width)
+        frame = np.arange(frames)[:, None, None]
+        i10 = (frame + ramp).astype(np.uint16)
+        q10 = (500 + frame + ramp).astype(np.uint16)
+        return i10, q10, i10 * 4 + 2**15 + 1, q10 * 4 + 3
+
+    def _burst(self, parts, chunks, frames=6, height=4, width=5, **settings_kw):
+        camera = FakeCamera(components=parts, chunks=chunks)
+        camera.node_map.READ = dict(FakeNodeMap.READ, Width=width, Height=height)
         driver, _, _ = self._driver(camera=camera)
         driver.connect()
-        driver.configure(LockInSettings(settle_s=0, burst_frames=6, fetch_timeout_s=3))
+        driver.configure(LockInSettings(settle_s=0, burst_frames=frames, fetch_timeout_s=3,
+                                        **settings_kw))
+        return driver, camera
+
+    def test_rig_layout_120_parts_of_542_x_512(self):
+        """Regression for the rig failure 'Expected 2 components (I, Q), got
+        120': 60 frames arrive as 120 parts of 542 x 512, I frames first."""
+        frames, height, width = 60, 542, 512
+        i10, q10, raw_i, raw_q = self._raw_burst(frames, height, width)
+        parts, chunks = multipart(raw_i, raw_q, "planar")
+        self.assertEqual(len(parts), 120)
+        driver, camera = self._burst(parts, chunks, frames, height, width,
+                                     reference_frequency_hz=10_000.0, n_periods=10,
+                                     sensitivity=0.05, coupling="DC")
         burst = driver.acquire_burst()
-        self.assertEqual(burst.i.shape, (frames, height, width))
-        np.testing.assert_array_equal(burst.i.ravel(), values)
-        np.testing.assert_array_equal(burst.q.ravel(), 1023 - values % 1024)
+        self.assertEqual(burst.i.shape, (60, 542, 512))
+        self.assertEqual(burst.q.shape, (60, 542, 512))
         self.assertEqual(burst.i.dtype, np.uint16)
+        np.testing.assert_array_equal(burst.i, i10)
+        np.testing.assert_array_equal(burst.q, q10)
+        self.assertEqual(burst.part_layout["part_count"], 120)
+        self.assertEqual(burst.part_layout["order"], PLANAR)
+        self.assertEqual(burst.part_layout["order_source"], SOURCE_CHUNK)
+        self.assertEqual(burst.raw_max, int(raw_i.max()))
         self.assertEqual(camera.calls, ["start", ("fetch", 3.0), "stop"])
         self.assertIn(("TriggerSoftware", "execute"), camera.node_map.log)
         self.assertEqual(burst.frames_discarded, 0)
+
+    def test_part_order_comes_from_the_metadata(self):
+        frames, height, width = 6, 4, 5
+        i10, q10, raw_i, raw_q = self._raw_burst(frames, height, width)
+        for order, first, expected in (("interleaved", 0, INTERLEAVED),
+                                       ("shuffled", 1, OTHER),
+                                       ("planar", 17, PLANAR)):
+            with self.subTest(order=order):
+                parts, chunks = multipart(raw_i, raw_q, order, first_frame=first)
+                driver, _ = self._burst(parts, chunks)
+                burst = driver.acquire_burst()
+                np.testing.assert_array_equal(burst.i, i10)
+                np.testing.assert_array_equal(burst.q, q10)
+                self.assertEqual(burst.part_layout["order"], expected)
+                self.assertEqual(burst.part_layout["first_frame_number"], first)
+
+    def test_without_chunk_data_the_heliotis_layout_is_assumed_and_said(self):
+        frames, height, width = 6, 4, 5
+        i10, q10, raw_i, raw_q = self._raw_burst(frames, height, width)
+        parts, _ = multipart(raw_i, raw_q, "planar")
+        driver, _ = self._burst(parts, None)
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "WARNING") as logs:
+            burst = driver.acquire_burst()
+        self.assertIn("assumed", "\n".join(logs.output))
+        np.testing.assert_array_equal(burst.i, i10)
+        np.testing.assert_array_equal(burst.q, q10)
+        self.assertEqual(burst.part_layout["order_source"], SOURCE_ASSUMED)
+        self.assertIn("assumed", part_layout_text(burst.part_layout))
+
+    def test_configure_enables_part_chunks(self):
+        driver, _, camera = self._driver()
+        driver.connect()
+        camera.node_map.log.clear()
+        driver.configure(LockInSettings(settle_s=0, burst_frames=6))
+        writes = camera.node_map.writes()
+        self.assertIn(("ChunkModeActive", True), writes)
+        selected = [writes[k][1] for k, (name, _) in enumerate(writes)
+                    if name == "ChunkSelector" and writes[k + 1] == ("ChunkEnable", True)]
+        self.assertEqual(selected, ["PartCount", "PartType", "PartFrameNo"])
+        self.assertIsNone(driver.part_chunks_problem)
+
+    def test_chunk_enable_failure_is_a_warning_not_an_error(self):
+        driver, _, camera = self._driver()
+        driver.connect()
+        camera.node_map.fail_writes["ChunkModeActive"] = RuntimeError("not writable")
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "WARNING"):
+            driver.configure(LockInSettings(settle_s=0, burst_frames=6))
+        self.assertIn("not writable", driver.part_chunks_problem)
+
+    def test_wrong_part_count_is_refused_and_says_what_arrived(self):
+        frames, height, width = 6, 4, 5
+        _, _, raw_i, raw_q = self._raw_burst(frames, height, width)
+        parts, chunks = multipart(raw_i, raw_q, "planar")
+        cases = {
+            "two parts missing": (parts[:-2], chunks[:-2],
+                                  r"expected 2 x 6 = 12 parts.*received 10 part\(s\): "
+                                  r"10 x \(4, 5\)"),
+            "old 2-part assumption": ([raw_i.ravel(), raw_q.ravel()], None,
+                                      r"expected 2 x 6 = 12 parts.*received 2 part\(s\): "
+                                      r"2 x \(120,\)"),
+        }
+        for label, (bad_parts, bad_chunks, pattern) in cases.items():
+            with self.subTest(label):
+                driver, camera = self._burst(bad_parts, bad_chunks)
+                with self.assertRaisesRegex(LockInCameraError, pattern), \
+                        self.assertLogs("hardware.lockin_camera.heliCam_c4", "ERROR"):
+                    driver.acquire_burst()
+                self.assertEqual(camera.calls[-1], "stop")
+
+    def test_wrong_part_shape_is_refused(self):
+        frames, height, width = 6, 4, 5
+        _, _, raw_i, raw_q = self._raw_burst(frames, height, width)
+        parts, chunks = multipart(raw_i, raw_q, "planar")
+        parts[3] = parts[3][:, :4]
+        driver, _ = self._burst(parts, chunks)
+        with self.assertRaisesRegex(LockInCameraError,
+                                    r"part 3 has shape \(4, 4\).*expected 4 x 5"), \
+                self.assertLogs("hardware.lockin_camera.heliCam_c4", "ERROR"):
+            driver.acquire_burst()
+
+    def test_inconsistent_metadata_is_refused(self):
+        frames, height, width = 6, 4, 5
+        _, _, raw_i, raw_q = self._raw_burst(frames, height, width)
+        parts, chunks = multipart(raw_i, raw_q, "planar")
+        # chunks: I0..I5 at 0..5, Q0..Q5 at 6..11
+        cases = {
+            "seven I, five Q": (chunks[:6] + [("I", 6)] + chunks[7:], r"ChunkPartType"),
+            "unknown type": ([("Surface", 0)] + chunks[1:], r"'Surface'"),
+            "repeated frame": (chunks[:5] + [("I", 0)] + chunks[6:], r"appear twice"),
+            "I/Q frames differ": (chunks[:6] + [("Q", 9)] + chunks[7:], r"different frame"),
+        }
+        for label, (bad, pattern) in cases.items():
+            with self.subTest(label):
+                driver, _ = self._burst(parts, bad)
+                with self.assertRaisesRegex(LockInCameraError, pattern), \
+                        self.assertLogs("hardware.lockin_camera.heliCam_c4", "ERROR"):
+                    driver.acquire_burst()
+
+    def test_chunk_part_count_mismatch_is_refused(self):
+        frames, height, width = 6, 4, 5
+        _, _, raw_i, raw_q = self._raw_burst(frames, height, width)
+        parts, chunks = multipart(raw_i, raw_q, "planar")
+        driver, camera = self._burst(parts, chunks)
+        camera.node_map.chunk_part_count = 2
+        with self.assertRaisesRegex(LockInCameraError, r"reports 2 \(ChunkPartCount\)"):
+            driver.acquire_burst()
+        self.assertEqual(camera.calls[-1], "stop")
 
     def test_timeout_external_says_no_reference_and_stops(self):
         camera = FakeCamera(timeout=True)

@@ -1,10 +1,13 @@
 """SimLockInCamera and framework/lockin_analysis.py (no hardware)."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from framework import lockin_analysis as analysis
+from hardware.lockin_camera import burst as burst_module
+from hardware.lockin_camera.burst import PartInfo
 from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT
 from hardware.lockin_camera.settings import LockInSettings, LockInTimeout, frame_periods
 from hardware.lockin_camera.sim_lockin_camera import SimLockInCamera
@@ -81,6 +84,43 @@ class SimLockInCameraTests(unittest.TestCase):
         self.assertGreater(stats.fraction_at_zero, 0)
         self.assertEqual(stats.saturated_fraction_excluding_stuck, 0.0)
         self.assertIn("likely defective", analysis.statistics_text("I", stats))
+
+    def test_burst_goes_through_the_real_cameras_part_layout(self):
+        """The simulator builds the buffer the real camera sends (2 x N
+        Mono16 parts with chunk metadata) and assembles it with the driver's
+        assemble_iq(), so a 2-part assumption would fail here too."""
+        camera, _ = _camera()
+        calls = []
+        real = burst_module.assemble_iq
+
+        def spy(parts, frames, height, width, part_info=None):
+            calls.append((len(parts), {np.asarray(p).shape for p in parts}, part_info))
+            return real(parts, frames, height, width, part_info=part_info)
+
+        with mock.patch("hardware.lockin_camera.sim_lockin_camera.assemble_iq", spy):
+            camera.configure(_led_settings(burst_frames=60))
+            burst = camera.acquire_burst()
+        (count, shapes, part_info), = calls
+        self.assertEqual(count, 120)
+        self.assertEqual(shapes, {(30, 20)})
+        self.assertEqual(part_info[:2], [PartInfo("I", 0), PartInfo("I", 1)])
+        self.assertEqual(part_info[60], PartInfo("Q", 0))
+        self.assertEqual(burst.i.shape, (60, 30, 20))
+        self.assertEqual(burst.part_layout["part_count"], 120)
+        self.assertEqual(burst.part_layout["order"], burst_module.PLANAR)
+        self.assertEqual(burst.part_layout["order_source"], burst_module.SOURCE_CHUNK)
+        self.assertEqual(burst.raw_max, 4 * int(max(burst.i.max(), burst.q.max())))
+
+    def test_buffer_parts_round_trip(self):
+        rng = np.random.default_rng(1)
+        i = rng.integers(0, 1024, (4, 3, 2)).astype(np.uint16)
+        q = rng.integers(0, 1024, (4, 3, 2)).astype(np.uint16)
+        parts, info = SimLockInCamera.buffer_parts(i, q)
+        self.assertEqual(len(parts), 8)
+        i2, q2, layout, _ = burst_module.assemble_iq(parts, 4, 3, 2, part_info=info)
+        np.testing.assert_array_equal(i2, i)
+        np.testing.assert_array_equal(q2, q)
+        self.assertEqual(layout["order"], burst_module.PLANAR)
 
     def test_close_is_idempotent_and_led_off(self):
         camera, _ = _camera()

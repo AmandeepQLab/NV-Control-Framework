@@ -16,6 +16,10 @@ Camera window, not the camera's physics):
   burst raises LockInTimeout, as the real camera's fetch() does.
 - Read-back like the real camera: with an External reference the actual
   frequency and frame rate read target x (1 + deviation).
+- The buffer layout of the real camera: a burst is built as 2 x N Mono16
+  parts (raw = 4 x the 10-bit value), all I frames then all Q frames, each
+  with its chunk metadata (channel, frame number), and assembled by the
+  driver's own assemble_iq(), so a layout bug shows up in --sim and tests.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ import time
 
 import numpy as np
 
-from hardware.lockin_camera.burst import LockInBurst
+from hardware.lockin_camera.burst import LockInBurst, assemble_iq, planar_part_info
 from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT
 from hardware.lockin_camera.settings import (
     FULL_SCALE,
@@ -186,10 +190,23 @@ class SimLockInCamera:
             q = np.clip(np.rint(q), 0, FULL_SCALE).astype(np.uint16)
             i[(slice(None), *self.dead_pixels)] = 0
             q[(slice(None), *self.dead_pixels)] = 0
+            parts, part_info = self.buffer_parts(i, q)
+            i, q, layout, raw_max = assemble_iq(parts, frames, *self.shape,
+                                                part_info=part_info)
             self.bursts += 1
             return LockInBurst(i=i, q=q, acquire_s=time.perf_counter() - started,
                                settings=settings.to_dict(), read_back=dict(self.read_back),
-                               raw_max=int(max(i.max(), q.max())) * 4)
+                               raw_max=raw_max, part_layout=layout)
+
+    @staticmethod
+    def buffer_parts(i, q):
+        """What the real camera sends for 10-bit I and Q [frame, y, x]: one
+        Mono16 part per channel and frame (raw = 4 x value), all I frames
+        then all Q frames, and each part's chunk metadata."""
+        frames = len(i)
+        parts = [(frame.astype(np.uint16) * 4) for frame in i]
+        parts += [(frame.astype(np.uint16) * 4) for frame in q]
+        return parts, planar_part_info(frames)
 
     def close(self):
         with self._lock:

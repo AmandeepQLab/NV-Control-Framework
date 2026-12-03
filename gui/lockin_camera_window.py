@@ -32,6 +32,7 @@ from gui import style
 from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
 from gui.widgets import run_button
 from gui.widgets.collapsible_section import CollapsibleSection
+from hardware.lockin_camera.burst import part_layout_text
 from hardware.lockin_camera.heliCam_c4 import UPPER_LIMIT
 from hardware.lockin_camera.settings import (
     BURST_FRAMES_MAX, BURST_FRAMES_MIN, COUPLINGS, REFERENCE_INPUTS,
@@ -680,7 +681,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.mean_q_curve.setData(frames, result["mean_q"])
         self.result_labels["burst"].setText(
             f"{burst.i.shape[0]} × {burst.i.shape[1]} × {burst.i.shape[2]} (I and Q), "
-            f"{burst.acquire_s:.2f} s trigger to data")
+            f"{burst.acquire_s:.2f} s trigger to data"
+            + (f"\nParts: {part_layout_text(burst.part_layout)}" if burst.part_layout else ""))
         rate, rate_source = self.frame_rate_for(settings, rb)
         self.result_labels["frame_rate"].setText(f"{rate:.2f} /s ({rate_source})")
         beat = result["beat"]
