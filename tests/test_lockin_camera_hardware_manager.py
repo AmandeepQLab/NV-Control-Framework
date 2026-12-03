@@ -29,8 +29,15 @@ def config_with_lockin(section=SECTION, reference_channel=True):
     config = ConfigManager("config/setupInfo.json")
     config.load()
     config.config = copy.deepcopy(config.config)
-    if section is not None:
+    if section is None:
+        config.config.pop("lockInCamera", None)
+    else:
         config.config["lockInCamera"] = copy.deepcopy(section)
+    pg = config.config["pulseGenerator"]
+    if not reference_channel and "lockInReference" in pg["channelNames"]:
+        keep = [i for i, n in enumerate(pg["channelNames"]) if n != "lockInReference"]
+        pg["channelNames"] = [pg["channelNames"][i] for i in keep]
+        pg["channelValues"] = [pg["channelValues"][i] for i in keep]
     if reference_channel:
         pg = config.config["pulseGenerator"]
         if "lockInReference" not in pg["channelNames"]:

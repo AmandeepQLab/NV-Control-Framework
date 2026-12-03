@@ -266,10 +266,22 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertEqual(rows["Lock-in camera"], "OK")
 
 
+class _ConfigWithoutLockIn:
+    """The real setupInfo.json without a "lockInCamera" section (setup-1)."""
+
+    def __new__(cls, path):
+        from tests.test_lockin_camera_hardware_manager import config_with_lockin
+
+        config = config_with_lockin(section=None, reference_channel=False)
+        config.load = lambda: None
+        return config
+
+
 class MainWindowWithoutLockInTests(unittest.TestCase):
     def test_button_disabled_without_section(self):
         from gui.main_window import MainWindow
-        main = MainWindow(sim=True)
+        with patch("gui.main_window.ConfigManager", _ConfigWithoutLockIn):
+            main = MainWindow(sim=True)
         try:
             self.assertFalse(main.open_lockin_camera_button.isEnabled())
             self.assertIn("lockInCamera", main.open_lockin_camera_button.toolTip())
