@@ -1,8 +1,10 @@
-"""Persisted image-display preferences (the "display" section of setupInfo.json).
+"""Image-display colormaps: the shared list and where each view keeps its choice.
 
-Each image display keeps its colormap choice under its own key. Values are
-stored lowercase -- the pyqtgraph/matplotlib colormap name -- and shown in
-the combo box with the capitalisation the Zero Field widget uses.
+The live view and the Zero Field image keep their colormap in the "display"
+section of setupInfo.json, each under its own key. The value stored is the
+matplotlib colormap name ("viridis", "gray_r", "RdBu"); the combo box shows
+the COLORMAPS text. Other views (lock-in camera, ODMR analysis map) keep
+theirs in the app's UI-state store (load_view_colormap()/save_view_colormap()).
 
 Saving rewrites only the "display" section's text, so the rest of
 setupInfo.json (its formatting included) is left byte-for-byte intact. If
@@ -18,21 +20,101 @@ import tempfile
 from pathlib import Path
 
 import pyqtgraph as pg
+from PyQt6.QtCore import Qt
 
 LOGGER = logging.getLogger(__name__)
 
-# Must match ZeroFieldWidget.colormap_combo, the reference implementation
-# (tests/test_colormap_selectors.py checks it does).
-COLORMAP_NAMES = ["Gray", "Viridis", "Plasma", "Inferno", "Magma"]
+# The one colormap list of every selector in the app: (combo-box text,
+# matplotlib name). The matplotlib name is what is stored; the five
+# original entries keep their names and stored values. All come with
+# matplotlib, already installed.
+COLORMAPS = (
+    ("Gray", "gray"),
+    ("Gray (inverted)", "gray_r"),
+    ("Viridis", "viridis"),
+    ("Plasma", "plasma"),
+    ("Inferno", "inferno"),
+    ("Magma", "magma"),
+    ("Cividis", "cividis"),
+    ("Turbo", "turbo"),
+    ("Hot", "hot"),
+    ("Bone", "bone"),
+    ("Cool-warm (diverging)", "coolwarm"),
+    ("RdBu (diverging)", "RdBu"),
+    ("Seismic (diverging)", "seismic"),
+)
+COLORMAP_NAMES = [text for text, _ in COLORMAPS]
+DIVERGING_COLORMAPS = frozenset({"coolwarm", "RdBu", "seismic"})
 DEFAULT_COLORMAP = "Gray"
 
 LIVE_VIEW_COLORMAP_KEY = "live_view_colormap"
 ZFE_COLORMAP_KEY = "zfe_colormap"
 
+DIVERGING_TOOLTIP = (
+    "Diverging colour map: the centre colour marks the middle of the range. "
+    "For signed data (lock-in I/Q, phase, differences, ratio - 1) tick "
+    "\"Symmetric around 0\" under Levels, so that 0 is the centre colour.")
+
+
+def colormap_key(name):
+    """The matplotlib name for a combo-box entry (or a stored value), any
+    capitalisation; None if it is not in the list."""
+    wanted = str(name).strip().lower()
+    for text, key in COLORMAPS:
+        if wanted in (text.lower(), key.lower()):
+            return key
+    return None
+
+
+def colormap_text(name):
+    """The combo-box text for an entry or stored value; None if unknown."""
+    key = colormap_key(name)
+    for text, candidate in COLORMAPS:
+        if candidate == key:
+            return text
+    return None
+
+
+def is_diverging(name):
+    return colormap_key(name) in DIVERGING_COLORMAPS
+
 
 def colormap_for(name):
     """The pyqtgraph ColorMap for a combo-box entry such as "Viridis"."""
-    return pg.colormap.get(name.lower(), source="matplotlib")
+    key = colormap_key(name)
+    if key is None:
+        raise ValueError(f"Unknown colormap {name!r}")
+    return pg.colormap.get(key, source="matplotlib")
+
+
+def populate_colormap_combo(combo, tooltip=""):
+    """Fill *combo* with the shared list; diverging entries get a tooltip
+    suggesting "Symmetric around 0" (only suggested, never forced)."""
+    combo.clear()
+    combo.addItems(COLORMAP_NAMES)
+    for index, (_, key) in enumerate(COLORMAPS):
+        if key in DIVERGING_COLORMAPS:
+            combo.setItemData(index, DIVERGING_TOOLTIP, Qt.ItemDataRole.ToolTipRole)
+    combo.setMaxVisibleItems(len(COLORMAPS))
+    if tooltip:
+        combo.setToolTip(
+            tooltip + " Diverging maps (Cool-warm, RdBu, Seismic) suit signed "
+            "data; use them with \"Symmetric around 0\" under Levels.")
+
+
+def load_view_colormap(view_key, default=DEFAULT_COLORMAP):
+    """Combo-box text remembered for an image view in the app's UI-state
+    store (QSettings; see collapsible_section.load_display_state), else
+    *default*. For views whose colormap is not in setupInfo.json."""
+    from gui.widgets.collapsible_section import load_display_state
+    return colormap_text(load_display_state(f"{view_key}/colormap", "") or "") or default
+
+
+def save_view_colormap(view_key, name):
+    from gui.widgets.collapsible_section import save_display_state
+    key = colormap_key(name)
+    if key is not None:
+        save_display_state(f"{view_key}/colormap", key)
 
 
 def load_colormap(cfg, key):
@@ -46,9 +128,9 @@ def load_colormap(cfg, key):
     except (AttributeError, KeyError, TypeError):
         pass
     if isinstance(stored, str):
-        for name in COLORMAP_NAMES:
-            if name.lower() == stored.strip().lower():
-                return name
+        text = colormap_text(stored)
+        if text is not None:
+            return text
         LOGGER.warning("Unknown colormap %r for display.%s; using Gray.", stored, key)
     return DEFAULT_COLORMAP
 
@@ -70,7 +152,7 @@ def save_colormap(cfg, key, name):
     config_path = getattr(cfg, "config_path", None)
     if config_path is None:
         return
-    value = name.lower()
+    value = colormap_key(name) or name.lower()
     config = getattr(cfg, "config", None)
     if isinstance(config, dict):
         display = config.setdefault("display", {})

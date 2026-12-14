@@ -53,13 +53,14 @@ from gui.close_confirmation import (
 )
 from gui.stability_gate import StabilityMonitor
 from gui.display_settings import (
-    COLORMAP_NAMES,
     LIVE_VIEW_COLORMAP_KEY,
     colormap_for,
     load_colormap,
+    populate_colormap_combo,
     save_colormap,
     select_colormap,
 )
+from gui.widgets.image_levels import ImageLevelsSection
 from utils.camera_diagnostics import log_event
 from framework.logging_setup import log_qt_message, setup_logging
 from framework.frame_saving import (
@@ -431,10 +432,11 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         # Same selector as the Zero Field window's (gui/display_settings.py).
         colormap_row = QHBoxLayout()
         self.colormap_combo = QComboBox()
-        self.colormap_combo.addItems(COLORMAP_NAMES)
-        self.colormap_combo.setToolTip(
-            "Colour map of the live view. Display only; applied at once and "
-            "remembered (setupInfo.json, display.live_view_colormap).")
+        populate_colormap_combo(
+            self.colormap_combo,
+            tooltip=("Colour map of the live view. Display only; applied at "
+                     "once and remembered (setupInfo.json, "
+                     "display.live_view_colormap)."))
         colormap_row.addWidget(_tipped("Colormap:", self.colormap_combo))
         colormap_row.addWidget(self.colormap_combo)
         colormap_row.addStretch()
@@ -486,6 +488,15 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         self.image_view = pg.ImageView(view=self.image_plot, name="LiveView")
         live_view_layout.addWidget(self.image_view, 1)
         self._init_live_view_colormap()
+
+        # Colour range of the live view (display only; gui/widgets/
+        # image_levels.py): Auto percentiles by default, Manual, Hold.
+        self.levels_section = ImageLevelsSection(
+            "live_view",
+            apply_levels=lambda low, high: self.image_view.setLevels(low, high),
+            histogram=self.image_view.getHistogramWidget().item,
+            decimals=3, unit="counts")
+        live_view_layout.addWidget(self.levels_section)
 
         # pyqtgraph's own "Normalization" box (Menu > Normalization), as a
         # folded section under the image; same widgets, same behaviour.
@@ -890,10 +901,13 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             effective_roi = self.acquisition_state.effective_roi
             x0, y0 = (0, 0) if effective_roi is None else effective_roi[:2]
             height, width = frame.shape[:2]
+            levels_section = getattr(self, "levels_section", None)
+            levels = None if levels_section is None else levels_section.levels_for(frame)
             self.image_view.setImage(
                 frame.T,
                 autoRange=False,
                 autoLevels=False,
+                levels=levels,
                 pos=(x0, y0),
             )
             binning = self.acquisition_state.binning

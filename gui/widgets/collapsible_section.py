@@ -17,11 +17,21 @@
   the header checkbox) changes, or when refresh_summary() is called.
 - The section reports its body's width even while collapsed, so a control
   column sized from it never clips when the section is opened.
+- Collapsed, the section is exactly as tall as its header (and summary):
+  its vertical size policy is Fixed, so a layout stretch factor never
+  keeps empty space under a folded section; the space goes to the other
+  widgets (e.g. the image). Expanded, its own size policy applies again.
+- summary_inline=True puts the summary on the header line, right of the
+  title (one line, elided), for wide sections such as Count statistics.
 - Open/closed state can be remembered across restarts (QSettings). It is
   off unless the app's entry point calls enable_state_persistence(), so
   tests, scripts and harnesses always get the documented defaults. The
   same store keeps a few layout values (load_layout_state()/
-  save_layout_state(), e.g. the Zero Field queue dock's height).
+  save_layout_state(), e.g. the Zero Field queue dock's height) and the
+  image views' display preferences (load_display_state()/
+  save_display_state(): levels mode, percentiles, manual range, colormap
+  of views whose colormap is not in setupInfo.json). Never an experiment
+  setting.
 """
 
 import os
@@ -34,6 +44,8 @@ from PyQt6.QtWidgets import (
 )
 
 from gui import style
+
+QWIDGETSIZE_MAX = (1 << 24) - 1  # Qt's "no maximum" for widget sizes
 
 SETTINGS_ORGANIZATION = "NV Control"
 SETTINGS_APPLICATION = "nv_control"
@@ -88,6 +100,25 @@ def save_layout_state(key, value):
     _state_store.sync()
 
 
+def load_display_state(key, default=None):
+    """A remembered image-display preference stored under "display/<key>"
+    (levels, colormap), or *default* when persistence is off (tests,
+    scripts) or nothing is stored. Display only: never an experiment
+    setting, never in setupInfo.json."""
+    if _state_store is None:
+        return default
+    value = _state_store.value(f"display/{key}")
+    return default if value is None else value
+
+
+def save_display_state(key, value):
+    """Remember a display preference; a no-op unless persistence is enabled."""
+    if _state_store is None:
+        return
+    _state_store.setValue(f"display/{key}", value)
+    _state_store.sync()
+
+
 def _to_bool(value):
     if isinstance(value, str):
         return value.strip().lower() in ("true", "1")
@@ -107,9 +138,12 @@ class CollapsibleSection(QFrame):
     expanded_changed = pyqtSignal(bool)
 
     def __init__(self, title, *, expanded=False, checkbox=None,
-                 settings_key=None, tooltip="", body=None, parent=None):
+                 settings_key=None, tooltip="", body=None,
+                 summary_inline=False, parent=None):
         """*body*: an existing widget to fold instead of the default form
-        body (it then takes the section's extra height, e.g. a table)."""
+        body (it then takes the section's extra height, e.g. a table).
+        *summary_inline*: show the summary on the header line instead of
+        a line of its own."""
         super().__init__(parent)
         self.setObjectName("collapsibleSection")
         self._title = title
@@ -136,7 +170,23 @@ class CollapsibleSection(QFrame):
             "them: values are kept and used as set."
         )
         header.addWidget(self.toggle_button)
-        header.addStretch(1)
+
+        self.summary_label = QLabel()
+        self.summary_label.setObjectName("sectionSummary")
+        # Never widen the column for a long summary: wrap (or, inline, cut)
+        # to the width given.
+        self.summary_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        style.muted(self.summary_label)
+        self._summary_inline = bool(summary_inline)
+        if self._summary_inline:
+            self.summary_label.setContentsMargins(8, 0, 0, 0)
+            header.addWidget(self.summary_label, 1)
+            # Keeps the title on the left while the summary is hidden.
+            header.addStretch(0)
+        else:
+            header.addStretch(1)
 
         self.header_checkbox = checkbox
         if checkbox is not None:
@@ -144,16 +194,10 @@ class CollapsibleSection(QFrame):
             checkbox.toggled.connect(self._on_header_checkbox)
         outer.addLayout(header)
 
-        self.summary_label = QLabel()
-        self.summary_label.setObjectName("sectionSummary")
-        self.summary_label.setWordWrap(True)
-        # Never widen the column for a long summary: wrap to the width given.
-        self.summary_label.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
-        self.summary_label.setContentsMargins(style.SECTION_INDENT + 14, 0, 0, 2)
-        style.muted(self.summary_label)
-        outer.addWidget(self.summary_label)
+        if not self._summary_inline:
+            self.summary_label.setWordWrap(True)
+            self.summary_label.setContentsMargins(style.SECTION_INDENT + 14, 0, 0, 2)
+            outer.addWidget(self.summary_label)
 
         if body is None:
             self.body = QWidget()
@@ -165,6 +209,12 @@ class CollapsibleSection(QFrame):
             self.body = body
             self._body_layout = body.layout()
             outer.addWidget(self.body, 1)
+
+        # The size policy and maximum height while expanded; collapsed
+        # uses Fixed vertically and no maximum (Qt's layouts ignore a Fixed
+        # policy when a maximum height is set, and stretch up to it).
+        self._expanded_vertical_policy = self.sizePolicy().verticalPolicy()
+        self._expanded_maximum_height = self.maximumHeight()
 
         if _state_store is not None and settings_key:
             stored = _state_store.value(self._state_key())
@@ -256,6 +306,39 @@ class CollapsibleSection(QFrame):
         )
         self.body.setVisible(expanded)
         self._update_summary_visibility()
+        self._apply_vertical_policy()
+
+    def setSizePolicy(self, *args):
+        """Keep the caller's vertical policy for the expanded state."""
+        super().setSizePolicy(*args)
+        if hasattr(self, "_expanded_vertical_policy") and not getattr(
+                self, "_setting_own_policy", False):
+            self._expanded_vertical_policy = self.sizePolicy().verticalPolicy()
+            self._apply_vertical_policy()
+
+    def setMaximumHeight(self, height):
+        """Keep the caller's maximum height for the expanded state."""
+        self._expanded_maximum_height = height
+        if self.is_expanded():
+            super().setMaximumHeight(height)
+
+    def _apply_vertical_policy(self):
+        """Collapsed: Fixed with no maximum height, i.e. exactly the header
+        (and summary) height; expanded: the section's own policy and
+        maximum height."""
+        expanded = self.is_expanded()
+        policy = self.sizePolicy()
+        policy.setVerticalPolicy(
+            self._expanded_vertical_policy if expanded
+            else QSizePolicy.Policy.Fixed)
+        self._setting_own_policy = True
+        try:
+            super().setSizePolicy(policy)
+        finally:
+            self._setting_own_policy = False
+        super().setMaximumHeight(
+            self._expanded_maximum_height if expanded else QWIDGETSIZE_MAX)
+        self.updateGeometry()
 
     def _update_summary_visibility(self):
         self.summary_label.setText(self._summary_text)

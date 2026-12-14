@@ -32,6 +32,14 @@ from gui import style
 from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
 from gui.widgets import run_button
 from gui.widgets.collapsible_section import CollapsibleSection
+from gui.widgets.image_levels import ImageLevelsSection
+from gui.display_settings import (
+    colormap_for,
+    load_view_colormap,
+    populate_colormap_combo,
+    save_view_colormap,
+    select_colormap,
+)
 from hardware.lockin_camera.burst import part_layout_text
 from hardware.lockin_camera.heliCam_c4 import UPPER_LIMIT
 from hardware.lockin_camera.settings import (
@@ -55,6 +63,10 @@ BURST_TOOLTIP = {
     run_button.BLOCKED: "Not available now (an experiment is using the Pulse Streamer, or "
                         "the lock-in camera is missing).",
 }
+
+
+# Key of this window's display preferences (colormap, levels) in the UI-state store.
+LOCKIN_VIEW_KEY = "lockin"
 
 
 def _tipped(text, field):
@@ -379,6 +391,15 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.image_combo.currentTextChanged.connect(self._show_image)
         image_row.addWidget(_tipped("Image:", self.image_combo))
         image_row.addWidget(self.image_combo, 1)
+        self.colormap_combo = QComboBox()
+        populate_colormap_combo(
+            self.colormap_combo,
+            tooltip=("Colour map of the burst image. Display only; applied at "
+                     "once and remembered for this window."))
+        select_colormap(self.colormap_combo, load_view_colormap(LOCKIN_VIEW_KEY))
+        self.colormap_combo.currentTextChanged.connect(self._on_colormap_changed)
+        image_row.addWidget(_tipped("Colormap:", self.colormap_combo))
+        image_row.addWidget(self.colormap_combo, 1)
         right_layout.addLayout(image_row)
         self.image_view = pg.ImageView(name="LockInImage")
         self.image_view.setToolTip("The selected image of the last burst (x right, y down).")
@@ -388,6 +409,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.image_view.ui.menuBtn.setToolTip(
             "pyqtgraph's normalization options for the image (display only).")
         right_layout.addWidget(self.image_view, 2)
+        self.image_view.setColorMap(colormap_for(self.colormap_combo.currentText()))
+        # Colour range of the image (display only; gui/widgets/image_levels.py).
+        self.levels_section = ImageLevelsSection(
+            LOCKIN_VIEW_KEY,
+            apply_levels=lambda low, high: self.image_view.setLevels(low, high),
+            histogram=self.image_view.getHistogramWidget().item,
+            decimals=4)
+        right_layout.addWidget(self.levels_section)
         splitter.addWidget(right)
         splitter.setStretchFactor(1, 1)
         self._refresh_expected_beat()
@@ -738,7 +767,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             return
         burst = self.last_result["burst"]
         image = analysis.display_image(self.image_combo.currentText(), burst.i, burst.q)
-        self.image_view.setImage(image.T, autoLevels=True)
+        levels = self.levels_section.levels_for(image)
+        self.image_view.setImage(image.T, autoLevels=False, levels=levels)
+
+    def _on_colormap_changed(self, name):
+        self.image_view.setColorMap(colormap_for(name))
+        save_view_colormap(LOCKIN_VIEW_KEY, name)
 
     # ------------------------------------------------------------------
     # closing

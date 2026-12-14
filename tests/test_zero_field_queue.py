@@ -541,7 +541,8 @@ class ControlPanelLayoutTests(QueueWindowTestCase):
             groups,
             ["Output", "Saved image data", "Field sweep", "Settling",
              "Multi-scan averaging",
-             "Reference normalization", "Stability check", "Image display"],
+             "Reference normalization", "Stability check", "Image display",
+             "Levels"],
         )
         for control in (
             w.output_directory_edit, w.browse_output_button, w.save_data_check,

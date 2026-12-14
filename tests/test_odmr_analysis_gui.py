@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+from framework.display_levels import percentile_levels
 import pyqtgraph as pg
 from PyQt6.QtCore import QCoreApplication, QEvent, QThread, Qt
 from PyQt6.QtTest import QSignalSpy
@@ -661,12 +662,10 @@ class ODMRAnalysisStage2GuiTests(unittest.TestCase):
             result.f_plus_hz.T / 1.0e9,
             equal_nan=True,
         )
-        self.assertEqual(
+        np.testing.assert_allclose(
             self.window.panel.color_bar.values,
-            (
-                float(np.nanmin(result.f_plus_hz) / 1.0e9),
-                float(np.nanmax(result.f_plus_hz) / 1.0e9),
-            ),
+            percentile_levels(result.f_plus_hz / 1.0e9, 0.5, 99.5),
+            rtol=0, atol=1e-12,
         )
 
         previous_pixel = self.window.selected_pixel
@@ -709,12 +708,11 @@ class ODMRAnalysisStage2GuiTests(unittest.TestCase):
         panel = self.window.panel
 
         self.assertTrue(panel.color_bar.isVisible())
-        self.assertEqual(
+        # Auto levels: the 0.5 / 99.5 % percentiles of the map (GHz).
+        np.testing.assert_allclose(
             panel.color_bar.values,
-            (
-                float(np.nanmin(result.f_minus_hz) / 1.0e9),
-                float(np.nanmax(result.f_minus_hz) / 1.0e9),
-            ),
+            percentile_levels(result.f_minus_hz / 1.0e9, 0.5, 99.5),
+            rtol=0, atol=1e-12,
         )
         self.assertEqual(panel.color_bar.getAxis("left").labelText, "GHz")
 
@@ -747,14 +745,13 @@ class ODMRAnalysisStage2GuiTests(unittest.TestCase):
 
         panel.auto_scale_button.click()
 
-        automatic = (
-            float(np.nanmin(result.f_minus_hz) / 1.0e9),
-            float(np.nanmax(result.f_minus_hz) / 1.0e9),
-        )
-        self.assertEqual(panel.color_bar.values, automatic)
+        automatic = percentile_levels(result.f_minus_hz / 1.0e9, 0.5, 99.5)
+        np.testing.assert_allclose(panel.color_bar.values, automatic, rtol=0, atol=1e-12)
         np.testing.assert_allclose(panel.image_item.getLevels(), automatic)
-        self.assertEqual(panel.scale_min_spin.value(), automatic[0])
-        self.assertEqual(panel.scale_max_spin.value(), automatic[1])
+        # The typed manual range is kept for the next switch to Manual.
+        self.assertEqual(panel.scale_min_spin.value(), requested_levels[0])
+        self.assertEqual(panel.scale_max_spin.value(), requested_levels[1])
+        np.testing.assert_array_equal(panel.image_item.image, map_before)
 
     def test_colormap_selection_updates_image_and_colorbar(self):
         _path, frequency_hz, _mean, _fit = self._prepare_analysis()

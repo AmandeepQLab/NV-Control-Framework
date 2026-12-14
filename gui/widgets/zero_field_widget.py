@@ -26,6 +26,8 @@ from gui.widgets import run_button
 from gui.widgets.run_button import style_run_button
 from gui.widgets.stability_check_group import StabilitySettingsGroup, StabilityWaitBar
 from gui.widgets.collapsible_section import CollapsibleSection
+from gui.widgets.image_levels import ImageLevelsSection
+from gui.display_settings import colormap_for, populate_colormap_combo
 from gui import style
 
 
@@ -419,30 +421,13 @@ class ZeroFieldWidget(QWidget):
             "point's image. Display only.")
         display_form.addRow(self._tipped("Image:", self.display_mode_combo),
                             self.display_mode_combo)
-        self.display_scaling_combo = QComboBox()
-        self.display_scaling_combo.addItems(["Auto", "Manual"])
-        self.display_scaling_combo.setToolTip(
-            "Auto: intensity range from each image. Manual: the minimum and "
-            "maximum below.")
-        display_form.addRow(self._tipped("Scaling:", self.display_scaling_combo),
-                            self.display_scaling_combo)
-        self.display_min_spin = self._add_double(
-            display_form, "Minimum intensity:", -1e12, 1e12, 4, 0.0, "",
-            "Lowest displayed intensity (counts) with manual scaling.")
-        self.display_max_spin = self._add_double(
-            display_form, "Maximum intensity:", -1e12, 1e12, 4, 1.0, "",
-            "Highest displayed intensity (counts) with manual scaling.")
         self.colormap_combo = QComboBox()
-        self.colormap_combo.addItems(["Gray", "Viridis", "Plasma", "Inferno", "Magma"])
-        self.colormap_combo.setToolTip(
-            "Colour map of the Zero Field image. Applied at once and "
-            "remembered (setupInfo.json, display.zfe_colormap).")
+        populate_colormap_combo(
+            self.colormap_combo,
+            tooltip=("Colour map of the Zero Field image. Applied at once and "
+                     "remembered (setupInfo.json, display.zfe_colormap)."))
         display_form.addRow(self._tipped("Colormap:", self.colormap_combo),
                             self.colormap_combo)
-        self.display_scaling_combo.currentTextChanged.connect(
-            lambda mode: self._set_manual_display_controls_enabled(mode == "Manual")
-        )
-        self._set_manual_display_controls_enabled(False)
         self.line_profile_check = QCheckBox("Line profile")
         self.line_profile_check.setToolTip(
             "Show a draggable line on the image and plot the intensity along "
@@ -450,9 +435,15 @@ class ZeroFieldWidget(QWidget):
         display_form.addRow(self.line_profile_check)
         self.display_section.set_summary_provider(
             lambda: (f"{self.display_mode_combo.currentText()}, "
-                     f"{self.display_scaling_combo.currentText().lower()} scaling, "
                      f"{self.colormap_combo.currentText()}"
                      + (", line profile" if self.line_profile_check.isChecked() else "")))
+
+        # ---- Levels: colour range of the image (display only) -------------
+        self.levels_section = ImageLevelsSection(
+            "zfe",
+            apply_levels=lambda low, high: self.image_view.setLevels(low, high),
+            decimals=4)
+        control_layout.addWidget(self.levels_section)
 
         control_layout.addStretch()
         # Horizontal scrolling is off, so the column must be at least as
@@ -479,6 +470,7 @@ class ZeroFieldWidget(QWidget):
         # gui/pyqtgraph_teardown.py).
         self.image_view = pg.ImageView(name="ZeroFieldImage")
         image_layout.addWidget(self.image_view)
+        self.levels_section.watch_histogram(self.image_view.getHistogramWidget().item)
         self.pixel_inspector_label = QLabel("Pixel: --")
         self.pixel_inspector_label.setToolTip(
             "Position and intensity of the image pixel under the mouse.")
@@ -749,11 +741,12 @@ class ZeroFieldWidget(QWidget):
         self.progress_bar.setFormat(f"Progress: {current} / {total}")
         self.current_point_label.setText(f"Current scan point: {current} / {total}")
 
-    def update_image(self, image, levels, colormap_name):
-        """Render the selected display representation of an acquired image."""
+    def update_image(self, image, colormap_name):
+        """Render the selected display representation of an acquired image,
+        with the colour range from the Levels section."""
         self._displayed_image = np.asarray(image)
-        colormap = pg.colormap.get(colormap_name.lower(), source="matplotlib")
-        self.image_view.setColorMap(colormap)
+        self.image_view.setColorMap(colormap_for(colormap_name))
+        levels = self.levels_section.levels_for(self._displayed_image)
         self.image_view.setImage(image.T, autoLevels=False, levels=levels)
         self.update_line_profile()
 
@@ -817,10 +810,6 @@ class ZeroFieldWidget(QWidget):
             and self.save_data_check.isChecked()
         )
         self.save_raw_scans_check.setEnabled(enabled)
-
-    def _set_manual_display_controls_enabled(self, enabled):
-        self.display_min_spin.setEnabled(enabled)
-        self.display_max_spin.setEnabled(enabled)
 
     def set_running_state(self, running):
         """Status line only. The run button follows the window's

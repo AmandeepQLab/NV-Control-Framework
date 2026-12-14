@@ -5,7 +5,6 @@ import pyqtgraph as pg
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
-    QDoubleSpinBox,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -16,6 +15,19 @@ from PyQt6.QtWidgets import (
 
 from gui.widgets.initial_fit_parameters_dialog import DOUBLE_LORENTZIAN, FIT_TYPES
 from gui import style
+from framework.display_levels import AUTO
+from gui.display_settings import (
+    colormap_for,
+    load_view_colormap,
+    populate_colormap_combo,
+    save_view_colormap,
+    select_colormap,
+)
+from gui.widgets.image_levels import ImageLevelsSection
+
+# Display preferences of the result map (colormap, levels) in the UI-state store.
+ANALYSIS_MAP_VIEW_KEY = "odmr_analysis_map"
+DEFAULT_MAP_COLORMAP = "Viridis"
 
 
 def _tipped(text, field):
@@ -168,27 +180,16 @@ class ODMRAnalysisPanel(QWidget):
 
         color_controls = QHBoxLayout()
         self.colormap_combo = QComboBox()
-        self.colormap_combo.setToolTip("Colour map of the result map (display only).")
+        populate_colormap_combo(
+            self.colormap_combo,
+            tooltip=("Colour map of the result map (display only; remembered "
+                     "for this window)."))
+        select_colormap(
+            self.colormap_combo,
+            load_view_colormap(ANALYSIS_MAP_VIEW_KEY, DEFAULT_MAP_COLORMAP))
         color_controls.addWidget(_tipped("Colormap:", self.colormap_combo))
-        self.colormap_combo.addItems(
-            ["Viridis", "Plasma", "Inferno", "Magma", "Cividis"]
-        )
         color_controls.addWidget(self.colormap_combo)
-        self.scale_min_spin = self._make_scale_spinbox()
-        self.scale_min_spin.setToolTip(
-            "Lowest value of the colour scale, in the map's own unit. Display "
-            "only; Auto restores automatic limits.")
-        color_controls.addWidget(_tipped("Min:", self.scale_min_spin))
-        color_controls.addWidget(self.scale_min_spin)
-        self.scale_max_spin = self._make_scale_spinbox()
-        self.scale_max_spin.setToolTip(
-            "Highest value of the colour scale, in the map's own unit. Display "
-            "only; Auto restores automatic limits.")
-        color_controls.addWidget(_tipped("Max:", self.scale_max_spin))
-        color_controls.addWidget(self.scale_max_spin)
-        self.auto_scale_button = QPushButton("Auto")
-        self.auto_scale_button.setToolTip("Restore automatic color-scale limits")
-        color_controls.addWidget(self.auto_scale_button)
+        color_controls.addStretch(1)
         map_layout.addLayout(color_controls)
 
         self.map_title_label = QLabel("No pixel-fit map available.")
@@ -215,6 +216,18 @@ class ODMRAnalysisPanel(QWidget):
         self.status_legend_label = QLabel("")
         self.status_legend_label.setWordWrap(True)
         map_layout.addWidget(self.status_legend_label)
+        # Colour range of the map (display only; gui/widgets/image_levels.py).
+        # The colour bar is not interactive, so there are no handles to drag.
+        self.levels_section = ImageLevelsSection(
+            ANALYSIS_MAP_VIEW_KEY, apply_levels=self._apply_levels, decimals=9)
+        map_layout.addWidget(self.levels_section)
+        # Names kept from the former Min / Max / Auto row.
+        self.scale_min_spin = self.levels_section.min_spin
+        self.scale_max_spin = self.levels_section.max_spin
+        self.auto_scale_button = self.levels_section.auto_button
+        for spin in (self.scale_min_spin, self.scale_max_spin):
+            spin.setSingleStep(0.001)
+            spin.setKeyboardTracking(False)
         spatial_layout.addWidget(map_box, 3)
 
         pixel_plot_box = style.mark_card(QGroupBox("Selected Pixel Spectrum"))
@@ -234,6 +247,7 @@ class ODMRAnalysisPanel(QWidget):
         spatial_layout.addWidget(pixel_plot_box, 2)
 
         self._displayed_map = None
+        self._is_categorical_map = False
         self.selection_marker = pg.ScatterPlotItem(
             size=12, symbol="+", pen=pg.mkPen("y", width=2)
         )
@@ -250,19 +264,7 @@ class ODMRAnalysisPanel(QWidget):
         self.reconstruct_bz_button.clicked.connect(self.reconstruct_bz_requested.emit)
         self.map_combo.currentTextChanged.connect(self.map_selection_requested.emit)
         self.colormap_combo.currentTextChanged.connect(self._on_colormap_changed)
-        self.scale_min_spin.valueChanged.connect(self._apply_manual_scale)
-        self.scale_max_spin.valueChanged.connect(self._apply_manual_scale)
-        self.auto_scale_button.clicked.connect(self.restore_auto_scale)
         self.clear_pixel_results()
-
-    @staticmethod
-    def _make_scale_spinbox():
-        spinbox = QDoubleSpinBox()
-        spinbox.setRange(-1.0e12, 1.0e12)
-        spinbox.setDecimals(9)
-        spinbox.setSingleStep(0.001)
-        spinbox.setKeyboardTracking(False)
-        return spinbox
 
     def _on_map_clicked(self, event):
         if event.button() != Qt.MouseButton.LeftButton or self._displayed_map is None:
@@ -416,20 +418,14 @@ class ODMRAnalysisPanel(QWidget):
             if not finite.any():
                 self.clear_result_map(f"{title} has no valid pixels.")
                 return
-            low = float(np.min(values[finite]))
-            high = float(np.max(values[finite]))
-            if low == high:
-                padding = max(abs(low) * 1e-6, 1e-12)
-                low -= padding
-                high += padding
-            levels = (low, high)
+            levels = self.levels_section.levels_for(values)
 
             color_map = self._selected_color_map()
 
         self._is_categorical_map = bool(categorical)
-        self._automatic_levels = levels
+        if categorical:
+            self.levels_section.clear()
         self._set_scale_controls_enabled(not categorical)
-        self._set_scale_control_values(levels)
         self.color_bar.setLabel("left", units)
         self.color_bar.setColorMap(color_map)
         self.color_bar.setLevels(levels)
@@ -441,51 +437,33 @@ class ODMRAnalysisPanel(QWidget):
         self.image_view_box.autoRange()
 
     def _selected_color_map(self):
-        return pg.colormap.get(
-            self.colormap_combo.currentText().lower(), source="matplotlib"
-        )
+        return colormap_for(self.colormap_combo.currentText())
 
     def _set_scale_controls_enabled(self, enabled):
-        for widget in (
-            self.scale_min_spin,
-            self.scale_max_spin,
-            self.auto_scale_button,
-            self.colormap_combo,
-        ):
-            widget.setEnabled(bool(enabled))
+        self.levels_section.set_controls_enabled(enabled)
+        self.colormap_combo.setEnabled(bool(enabled))
 
-    def _set_scale_control_values(self, levels):
-        spins = (self.scale_min_spin, self.scale_max_spin)
-        blocked = [spin.blockSignals(True) for spin in spins]
-        try:
-            self.scale_min_spin.setValue(float(levels[0]))
-            self.scale_max_spin.setValue(float(levels[1]))
-        finally:
-            for spin, was_blocked in zip(spins, blocked):
-                spin.blockSignals(was_blocked)
-
-    def _apply_manual_scale(self, *_args):
+    def _apply_levels(self, low, high):
+        """Levels section -> colour bar (and so the map); display only."""
         if self._displayed_map is None or self._is_categorical_map:
-            return
-        low = self.scale_min_spin.value()
-        high = self.scale_max_spin.value()
-        if not low < high:
             return
         self.color_bar.setLevels((low, high))
 
     def restore_auto_scale(self):
+        """Back to automatic (percentile) levels."""
         if self._displayed_map is None or self._is_categorical_map:
             return
-        self._set_scale_control_values(self._automatic_levels)
-        self.color_bar.setLevels(self._automatic_levels)
+        self.levels_section.set_mode(AUTO)
 
-    def _on_colormap_changed(self, _name):
+    def _on_colormap_changed(self, name):
+        save_view_colormap(ANALYSIS_MAP_VIEW_KEY, name)
         if self._displayed_map is None or self._is_categorical_map:
             return
         self.color_bar.setColorMap(self._selected_color_map())
 
     def clear_result_map(self, message="No pixel-fit map available."):
         self._displayed_map = None
+        self._is_categorical_map = False
         self.image_item.clear()
         self.selection_marker.setData([])
         self.color_bar.hide()

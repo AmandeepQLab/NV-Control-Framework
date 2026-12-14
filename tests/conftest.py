@@ -164,6 +164,7 @@ ALLOWED_FILES = frozenset(
         "test_lockin_camera_hardware_manager.py",
         "test_lockin_camera_window.py",
         "test_live_frame_saving.py",
+        "test_image_display_levels.py",
         "test_pulse_streamer_loop.py",
     }
 )

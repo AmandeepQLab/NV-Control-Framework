@@ -217,15 +217,6 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
         self.widget.display_mode_combo.currentTextChanged.connect(
             self.handle_display_mode_changed
         )
-        self.widget.display_scaling_combo.currentTextChanged.connect(
-            self.handle_display_settings_changed
-        )
-        self.widget.display_min_spin.valueChanged.connect(
-            self.handle_display_settings_changed
-        )
-        self.widget.display_max_spin.valueChanged.connect(
-            self.handle_display_settings_changed
-        )
         self.widget.colormap_combo.currentTextChanged.connect(
             self.handle_display_settings_changed
         )
@@ -671,44 +662,12 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
         self._render_displayed_image()
 
     def _render_displayed_image(self):
-        """Render the existing display image with the selected visualization."""
+        """Render the existing display image with the selected colormap; the
+        colour range comes from the Levels section (display only)."""
         if self._current_display_image is None:
             return
-        try:
-            parameters = self._prepare_display_parameters(
-                self._current_display_image,
-                self.widget.display_scaling_combo.currentText(),
-                self.widget.display_min_spin.value(),
-                self.widget.display_max_spin.value(),
-                self.widget.colormap_combo.currentText(),
-            )
-        except ValueError as error:
-            self.widget.status_label.setText(f"Display settings: {error}")
-            return
-        self.widget.update_image(self._current_display_image, **parameters)
-
-    @staticmethod
-    def _prepare_display_parameters(
-        image, scaling_mode, manual_minimum, manual_maximum, colormap_name
-    ):
-        """Select rendering limits and colormap without altering image data."""
-        if scaling_mode == "Manual":
-            if manual_minimum >= manual_maximum:
-                raise ValueError("minimum intensity must be less than maximum intensity")
-            levels = (float(manual_minimum), float(manual_maximum))
-        else:
-            finite_values = np.asarray(image)[np.isfinite(image)]
-            if finite_values.size == 0:
-                levels = (0.0, 1.0)
-            else:
-                minimum = float(np.min(finite_values))
-                maximum = float(np.max(finite_values))
-                if minimum == maximum:
-                    padding = max(abs(minimum) * 0.01, 1.0)
-                    levels = (minimum - padding, maximum + padding)
-                else:
-                    levels = (minimum, maximum)
-        return {"levels": levels, "colormap_name": colormap_name}
+        self.widget.update_image(
+            self._current_display_image, self.widget.colormap_combo.currentText())
 
     @staticmethod
     def _capture_reference_image(reference_image, averaged_image):

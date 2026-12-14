@@ -106,9 +106,10 @@ class CountStatisticsPanel(CollapsibleSection):
         super().__init__(
             "Count statistics", expanded=True,
             settings_key="main/count_statistics", parent=parent,
+            summary_inline=True,
             tooltip=("Show or hide the count statistics. Folded, they keep "
-                     "running; the line below the title shows the status "
-                     "and mean."),
+                     "running; the header line shows the status, mean, std "
+                     "and samples, and the live view gets the space."),
         )
         self._settings_getter = settings_getter
         self._camera_owned = camera_owned

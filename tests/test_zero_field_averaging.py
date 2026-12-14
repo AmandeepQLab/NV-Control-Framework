@@ -9,6 +9,7 @@ import numpy as np
 from experiments.zero_field_experiment import ZeroFieldExperiment
 from framework.analysis.zero_field import mean_fluorescence_vs_field
 from framework.camera_ownership import register_camera_state_restorer
+from framework.display_levels import percentile_levels
 from framework.image_cube import ImageCube
 from gui.zero_field_window import ZeroFieldWindow
 from gui.zero_field_worker import ZeroFieldWorker, _is_hdf5_path
@@ -120,32 +121,21 @@ class ZeroFieldAveragingTests(unittest.TestCase):
         )
         _, expected_values = line_profile(displayed, (0, 0), (1, 1))
 
-        ZeroFieldWindow._prepare_display_parameters(
-            displayed, "Auto", 0.0, 1.0, "Gray"
-        )
-        _, auto_values = line_profile(displayed, (0, 0), (1, 1))
-        ZeroFieldWindow._prepare_display_parameters(
-            displayed, "Manual", -10.0, 20.0, "Magma"
-        )
-        _, manual_values = line_profile(displayed, (0, 0), (1, 1))
+        # Display levels (gui/widgets/image_levels.py) are computed from the
+        # displayed image without changing it.
+        percentile_levels(displayed, 0.5, 99.5)
+        percentile_levels(displayed, 0.0, 100.0, symmetric_around_zero=True)
+        _, after_values = line_profile(displayed, (0, 0), (1, 1))
 
-        np.testing.assert_array_equal(auto_values, expected_values)
-        np.testing.assert_array_equal(manual_values, expected_values)
+        np.testing.assert_array_equal(after_values, expected_values)
     def test_display_parameters_use_requested_scaling_without_changing_image(self):
         image = np.array([[1.0, 3.0], [5.0, 7.0]])
         original = image.copy()
 
-        auto_parameters = ZeroFieldWindow._prepare_display_parameters(
-            image, "Auto", -10.0, 10.0, "Viridis"
-        )
-        manual_parameters = ZeroFieldWindow._prepare_display_parameters(
-            image, "Manual", -2.0, 12.0, "Magma"
-        )
-
-        self.assertEqual(auto_parameters["levels"], (1.0, 7.0))
-        self.assertEqual(auto_parameters["colormap_name"], "Viridis")
-        self.assertEqual(manual_parameters["levels"], (-2.0, 12.0))
-        self.assertEqual(manual_parameters["colormap_name"], "Magma")
+        self.assertEqual(percentile_levels(image, 0.0, 100.0), (1.0, 7.0))
+        np.testing.assert_allclose(
+            percentile_levels(image, 0.5, 99.5),
+            np.percentile(image, [0.5, 99.5]))
         np.testing.assert_array_equal(image, original)
 
     def test_difference_display_uses_one_reference_without_changing_raw_images(self):
