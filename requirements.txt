@@ -20,6 +20,8 @@ numpy==2.4.6
 scipy==1.17.1
 matplotlib==3.10.9
 h5py==3.16.0
+# TIFF writing for the live view's "Save frame" (framework/frame_saving.py).
+pillow==12.2.0
 PyVISA==1.16.2
 pyserial==3.5
 andor3==0.3.4

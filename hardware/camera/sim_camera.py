@@ -13,6 +13,11 @@ LOGGER = logging.getLogger(__name__)
 
 class SimCamera:
 
+    # Same attributes as AndorNeoAndor3, for frames saved from the live
+    # view (framework/frame_saving.py); the simulator has no readout settings.
+    frame_file_label = "sim_camera"
+    readout_settings = None
+
     def __init__(
         self,
         image_shape=(64, 64),

@@ -1,6 +1,8 @@
 import sys
 import argparse
 import logging
+from datetime import datetime
+from pathlib import Path
 import pyqtgraph as pg # type: ignore
 
 from PyQt6.QtWidgets import ( # type: ignore
@@ -60,9 +62,22 @@ from gui.display_settings import (
 )
 from utils.camera_diagnostics import log_event
 from framework.logging_setup import log_qt_message, setup_logging
+from framework.frame_saving import (
+    FrameAverager,
+    camera_label,
+    frame_metadata,
+    save_frame,
+)
 
 
 LOGGER = logging.getLogger(__name__)
+
+# "Save frame" writes here (the repository's data folder, like the count log).
+_DEFAULT_FRAME_DIRECTORY = Path(__file__).resolve().parents[1] / "data"
+# Most frames "Average N frames" accepts; how often a running average checks
+# that the live view is still delivering its frames.
+MAX_AVERAGED_FRAMES = 1000
+_FRAME_CAPTURE_CHECK_MS = 250
 
 # How long a "Stop and Close" waits for worker threads before closing anyway.
 _CLOSE_WAIT_TIMEOUT_MS = 10_000
@@ -102,8 +117,11 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
     experiment_started = pyqtSignal(str, bool)
     experiment_finished = pyqtSignal()
 
-    def __init__(self, sim=False):
+    def __init__(self, sim=False, frame_directory=None):
         super().__init__()
+
+        # Where "Save frame" writes (tests pass a temporary directory).
+        self.frame_directory = Path(frame_directory or _DEFAULT_FRAME_DIRECTORY)
 
         # Running experiments, keyed by the window that started them:
         # window -> (experiment_name, magnet_is_swept).
@@ -420,7 +438,44 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         colormap_row.addWidget(_tipped("Colormap:", self.colormap_combo))
         colormap_row.addWidget(self.colormap_combo)
         colormap_row.addStretch()
+
+        # Save the raw frame (framework/frame_saving.py). pyqtgraph's own
+        # Export > HDF5 can't (see gui/pyqtgraph_export.py).
+        self.average_frames_spin = style.int_spin(
+            1, MAX_AVERAGED_FRAMES, 1, suffix="frames",
+            tooltip=(
+                "Average N frames: how many consecutive live-view frames "
+                "\"Save frame\" averages (mean per pixel) before saving. "
+                "1 = save one raw frame unchanged (16-bit TIFF). More than 1 "
+                "needs the stream running; the mean is saved as a 32-bit "
+                "float TIFF. Use it to reduce shot noise in a saved image."))
+        colormap_row.addWidget(_tipped("Average:", self.average_frames_spin))
+        colormap_row.addWidget(self.average_frames_spin)
+        self.save_frame_button = QPushButton("Save frame")
+        self.save_frame_button.setToolTip(
+            "Save the raw camera frame (counts as the camera delivered them: "
+            "no baseline subtraction, display scaling or colormap) to the "
+            "data folder as <camera>_frame_<YYYYMMDD_HHMMSS>.tif (16-bit, or "
+            "32-bit float for float data or a mean of several frames) plus a "
+            ".json sidecar (camera, exposure, binning, ROI, readout settings, "
+            "time, min/max). With the stream running it uses the next frame(s) "
+            "the camera delivers after the click; with the stream stopped, the "
+            "frame on screen. The saved path is shown in the status bar. Not "
+            "available while an experiment uses the camera.")
+        self.save_frame_button.clicked.connect(self.save_live_frame)
+        colormap_row.addWidget(self.save_frame_button)
         live_view_layout.addLayout(colormap_row)
+
+        # The newest live-view frame, unchanged, with the acquisition
+        # settings it was received under (for "Save frame" while stopped),
+        # and a running "Save frame" average (None when idle).
+        self._last_live_frame = None
+        self._last_live_frame_state = None
+        self._frame_capture = None
+        self._frame_capture_state = None
+        self._frame_capture_check = QTimer(self)
+        self._frame_capture_check.setInterval(_FRAME_CAPTURE_CHECK_MS)
+        self._frame_capture_check.timeout.connect(self._check_frame_capture)
 
         self.image_plot = pg.PlotItem()
         self.image_plot.showAxis("bottom", True)
@@ -825,6 +880,10 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         frame = self.camera.get_latest_frame()
 
         if frame is not None:
+            self._last_live_frame = frame
+            self._last_live_frame_state = self.acquisition_state
+            if getattr(self, "_frame_capture", None) is not None:
+                self._add_captured_frame(frame)
             self.count_statistics_panel.add_frame(frame)
             self._update_sensor_dimensions_from_full_frame(frame)
             log_event("gui_image_update", source="live stream", image_target="main live-view image")
@@ -876,6 +935,113 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             "left", f"Y ({binning}x{binning} effective binned pixels)"
         )
         self._pixel_axes_binning = binning
+
+    # =========================================================
+    # SAVE FRAME (raw live-view frame -> TIFF + JSON sidecar)
+    # =========================================================
+
+    @staticmethod
+    def _frame_settings_key(state):
+        """The settings that change what the camera delivers (not baseline)."""
+        return (state.acquisition_roi, state.exposure_s, state.binning)
+
+    def _frame_status(self, text):
+        self.statusBar().showMessage(text)
+
+    def save_live_frame(self):
+        """"Save frame": stream running -> the next N distinct frames after
+        the click (averaged if N > 1); stream stopped -> the frame on
+        screen (N must be 1). Never calls the camera itself."""
+        if self._frame_capture is not None:
+            return
+        if experiment_owns_camera(self.camera):
+            self._frame_status(
+                "Save frame: not available while an experiment uses the camera.")
+            return
+        count = self.average_frames_spin.value()
+        if self.timer.isActive():
+            # Frames from after the click only: the one on screen may still
+            # be from before a settings change.
+            self._frame_capture = FrameAverager(count, ignore=self._last_live_frame)
+            self._frame_capture_state = self.acquisition_state
+            self.save_frame_button.setEnabled(False)
+            self.average_frames_spin.setEnabled(False)
+            self._frame_capture_check.start()
+            self._frame_status(
+                "Save frame: waiting for the next frame…" if count == 1
+                else f"Save frame: averaging 0 / {count} frames…")
+            return
+        if count > 1:
+            self._frame_status(
+                f"Save frame: averaging {count} frames needs the stream running. "
+                "Start the stream, or set Average to 1 to save the frame on screen.")
+            return
+        if self._last_live_frame is None:
+            self._frame_status("Save frame: no frame yet. Start the stream first.")
+            return
+        self._write_frame(self._last_live_frame, self._last_live_frame_state, 1)
+
+    def _add_captured_frame(self, frame):
+        capture = self._frame_capture
+        if (self._frame_settings_key(self.acquisition_state)
+                != self._frame_settings_key(self._frame_capture_state)):
+            self._cancel_frame_capture("ROI, exposure or binning changed")
+            return
+        try:
+            counted = capture.add(frame)
+        except ValueError as error:
+            self._cancel_frame_capture(str(error))
+            return
+        if not counted:
+            return
+        if capture.complete:
+            state = self._frame_capture_state
+            self._end_frame_capture()
+            self._write_frame(capture.result(), state, capture.count,
+                              raw_dtype=capture.raw_dtype)
+        else:
+            self._frame_status(
+                f"Save frame: averaging {capture.collected} / {capture.count} frames…")
+
+    def _check_frame_capture(self):
+        """Cancel a running average when its frames stop coming."""
+        if self._frame_capture is None:
+            self._frame_capture_check.stop()
+        elif experiment_owns_camera(self.camera):
+            self._cancel_frame_capture("an experiment took the camera")
+        elif not self.timer.isActive():
+            self._cancel_frame_capture("the stream stopped")
+
+    def _cancel_frame_capture(self, reason):
+        capture = self._frame_capture
+        self._end_frame_capture()
+        if capture is not None:
+            self._frame_status(
+                f"Save frame cancelled after {capture.collected} / "
+                f"{capture.count} frames: {reason}. Nothing saved.")
+
+    def _end_frame_capture(self):
+        self._frame_capture = None
+        self._frame_capture_state = None
+        self._frame_capture_check.stop()
+        self.save_frame_button.setEnabled(True)
+        self.average_frames_spin.setEnabled(True)
+
+    def _write_frame(self, frame, state, count, raw_dtype=None):
+        """Write the TIFF + sidecar; return the TIFF path (None on failure)."""
+        metadata = frame_metadata(self.camera, state, count)
+        try:
+            tif_path, json_path = save_frame(
+                frame, self.frame_directory, camera_label(self.camera),
+                metadata, when=datetime.now(), raw_dtype=raw_dtype)
+        except Exception as error:
+            LOGGER.exception("Could not save the live-view frame")
+            self._frame_status(f"Save frame failed: {error}")
+            return None
+        LOGGER.info("Saved live-view frame (%d averaged): %s (+ %s)",
+                    count, tif_path, json_path.name)
+        self._frame_status(f"Frame saved: {tif_path}")
+        return tif_path
 
     # =========================================================
     # CAMERA SETTINGS
@@ -1400,6 +1566,10 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
 
         # Stop live view safely
         self.stop_stream()
+
+        # A "Save frame" average still collecting: drop it (nothing saved).
+        if getattr(self, "_frame_capture_check", None) is not None:
+            self._cancel_frame_capture("the application is closing")
 
         # Close the count-statistics CSV log, if one is open.
         panel = getattr(self, "count_statistics_panel", None)

@@ -14,9 +14,16 @@ LOGGER = logging.getLogger(__name__)
 
 class AndorNeoAndor3:
 
+    # File-name label of frames saved from the live view
+    # (framework/frame_saving.py).
+    frame_file_label = "andor_neo"
+
     def __init__(self, stream_shutdown_timeout_s=12.0):
 
         self.cam = None
+        # Readout settings configure_camera() set, for the "Save frame"
+        # sidecar; None until connected.
+        self.readout_settings = None
 
         self.exposure_time = 0.02
         self.roi = None
@@ -462,6 +469,32 @@ class AndorNeoAndor3:
         except Exception:
             pass
         self.cam.setBool("VerticallyCentreAOI", False)
+        self.readout_settings = self._configured_readout_settings()
+
+    def _configured_readout_settings(self):
+        """What configure_camera() set (cached, for saved-frame sidecars).
+
+        The gain's name is read back once here; a failed read leaves it
+        None and never stops the connection."""
+        gain_name = None
+        try:
+            gain_name = self.cam.getEnumStringByIndex(
+                "SimplePreAmpGainControl",
+                self.cam.getEnumIndex("SimplePreAmpGainControl"),
+            )
+        except Exception:
+            LOGGER.debug("Could not read SimplePreAmpGainControl's name", exc_info=True)
+        return {
+            "electronic_shuttering_mode": "Global",
+            "pixel_readout_rate": "280 MHz",
+            "simple_pre_amp_gain_control_index": 2,
+            "simple_pre_amp_gain_control": gain_name,
+            "pixel_encoding": "Mono16",
+            "spurious_noise_filter": True,
+            "overlap": False,
+            "source": "set by the driver at connect; gain name read back",
+        }
+
     # =====================================================
     # BUFFER TO IMAGE
     # =====================================================
