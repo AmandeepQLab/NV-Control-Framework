@@ -27,7 +27,7 @@ from gui.widgets.run_button import style_run_button
 from gui.widgets.stability_check_group import StabilitySettingsGroup, StabilityWaitBar
 from gui.widgets.collapsible_section import CollapsibleSection
 from gui.widgets.image_levels import ImageLevelsSection
-from gui.display_settings import colormap_for, populate_colormap_combo
+from gui.display_settings import ZFE_VIEW_KEY, colormap_for, populate_colormap_combo
 from gui import style
 
 
@@ -425,7 +425,7 @@ class ZeroFieldWidget(QWidget):
         populate_colormap_combo(
             self.colormap_combo,
             tooltip=("Colour map of the Zero Field image. Applied at once and "
-                     "remembered (setupInfo.json, display.zfe_colormap)."))
+                     "remembered for this view."))
         display_form.addRow(self._tipped("Colormap:", self.colormap_combo),
                             self.colormap_combo)
         self.line_profile_check = QCheckBox("Line profile")
@@ -440,7 +440,7 @@ class ZeroFieldWidget(QWidget):
 
         # ---- Levels: colour range of the image (display only) -------------
         self.levels_section = ImageLevelsSection(
-            "zfe",
+            ZFE_VIEW_KEY,
             apply_levels=lambda low, high: self.image_view.setLevels(low, high),
             decimals=4)
         control_layout.addWidget(self.levels_section)

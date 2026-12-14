@@ -54,10 +54,11 @@ from gui.close_confirmation import (
 from gui.stability_gate import StabilityMonitor
 from gui.display_settings import (
     LIVE_VIEW_COLORMAP_KEY,
+    LIVE_VIEW_KEY,
     colormap_for,
-    load_colormap,
+    load_view_colormap,
     populate_colormap_combo,
-    save_colormap,
+    save_view_colormap,
     select_colormap,
 )
 from gui.widgets.image_levels import ImageLevelsSection
@@ -435,8 +436,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         populate_colormap_combo(
             self.colormap_combo,
             tooltip=("Colour map of the live view. Display only; applied at "
-                     "once and remembered (setupInfo.json, "
-                     "display.live_view_colormap)."))
+                     "once and remembered for this view."))
         colormap_row.addWidget(_tipped("Colormap:", self.colormap_combo))
         colormap_row.addWidget(self.colormap_combo)
         colormap_row.addStretch()
@@ -492,7 +492,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
         # Colour range of the live view (display only; gui/widgets/
         # image_levels.py): Auto percentiles by default, Manual, Hold.
         self.levels_section = ImageLevelsSection(
-            "live_view",
+            LIVE_VIEW_KEY,
             apply_levels=lambda low, high: self.image_view.setLevels(low, high),
             histogram=self.image_view.getHistogramWidget().item,
             decimals=3, unit="counts")
@@ -919,10 +919,13 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             )
 
     def _init_live_view_colormap(self):
-        """Show and apply the saved live-view colormap, then track changes."""
+        """Show and apply the remembered live-view colormap (UI-state store;
+        the old setupInfo.json value is read once if none is stored yet),
+        then track changes."""
         select_colormap(
             self.colormap_combo,
-            load_colormap(getattr(self, "cfg", None), LIVE_VIEW_COLORMAP_KEY),
+            load_view_colormap(LIVE_VIEW_KEY, cfg=getattr(self, "cfg", None),
+                               legacy_key=LIVE_VIEW_COLORMAP_KEY),
         )
         self._apply_live_view_colormap(self.colormap_combo.currentText())
         self.colormap_combo.currentTextChanged.connect(
@@ -936,7 +939,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
 
     def _on_live_view_colormap_changed(self, name):
         self._apply_live_view_colormap(name)
-        save_colormap(getattr(self, "cfg", None), LIVE_VIEW_COLORMAP_KEY, name)
+        save_view_colormap(LIVE_VIEW_KEY, name)
 
     def _update_pixel_axes(self, binning):
         """Label plot axes with effective-pixel units when binning changes."""

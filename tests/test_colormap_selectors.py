@@ -1,9 +1,11 @@
-"""Hardware-free tests for the colormap selectors and their persistence.
+"""Hardware-free tests for the colormap selectors and where the choice is kept.
 
-The Zero Field selector (gui/widgets/zero_field_widget.py) is the reference;
-the main-window live view has an identical one. Both apply to the image
-already on screen -- no scan or stream is running in any test here -- and
-both persist to the "display" section of setupInfo.json.
+Every image view keeps its colormap in the app's UI-state store (QSettings;
+here a temporary INI file), key display/<view>/colormap. setupInfo.json is
+never written: the live view's and Zero Field's old display.* entries are
+read once, as the starting value, when the UI-state key is missing, and a
+missing entry is fine. Every test compares the config file's hash before
+and after.
 
 Colours are checked on the rendered QImage, not just the selected LUT, so
 "the displayed image changed" is what is actually asserted. Every test
@@ -11,6 +13,7 @@ builds and destroys its own window (see gui/pyqtgraph_teardown.py for the
 teardown fix that made that safe).
 """
 
+import hashlib
 import json
 import sys
 import tempfile
@@ -19,7 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from PyQt6.QtCore import QCoreApplication, QEvent
+from PyQt6.QtCore import QCoreApplication, QEvent, QSettings
 from PyQt6.QtWidgets import QApplication, QComboBox, QMainWindow
 
 _APP = QApplication.instance() or QApplication(sys.argv)
@@ -27,13 +30,16 @@ _APP = QApplication.instance() or QApplication(sys.argv)
 import pyqtgraph as pg
 
 from config.config_manager import ConfigManager
+from gui import display_settings
 from gui.display_settings import (
     COLORMAP_NAMES,
     LIVE_VIEW_COLORMAP_KEY,
     ZFE_COLORMAP_KEY,
-    load_colormap,
-    update_display_text,
+    legacy_colormap,
+    load_view_colormap,
+    save_view_colormap,
 )
+from gui.widgets import collapsible_section as cs
 from gui.main_window import MainWindow
 from gui.zero_field_window import ZeroFieldWindow
 
@@ -103,19 +109,55 @@ def _make_live_view(cfg):
     return main
 
 
-class LiveViewColormapTests(unittest.TestCase):
+def _sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class _StoreTest(unittest.TestCase):
+    """A temporary config file and UI-state INI file per test; the config
+    file's hash must not change."""
+
+    display = None
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
+        self.cfg, self.path = _make_cfg(self._tmp.name, display=self.display)
+        self.config_hash = _sha256(self.path)
+        self.ini = str(Path(self._tmp.name) / "ui_state.ini")
+        self.restart()
+        self.addCleanup(cs.disable_state_persistence)
 
+    def tearDown(self):
+        self.assertEqual(_sha256(self.path), self.config_hash,
+                         "setupInfo.json must never be written")
+
+    def restart(self):
+        """What the app's main() does at start: persistence on, same store."""
+        cs.enable_state_persistence(QSettings(self.ini, QSettings.Format.IniFormat))
+
+    def stored(self, view):
+        return QSettings(self.ini, QSettings.Format.IniFormat).value(f"display/{view}/colormap")
+
+    def reload_cfg(self):
+        from config.config_manager import ConfigManager as _CM
+        cfg = _CM(str(self.path))
+        cfg.load()
+        return cfg
+
+
+class LiveViewColormapTests(_StoreTest):
     def _show_frame(self, main):
         # What update_image() does with a frame, minus the camera.
         main.image_view.setImage(_RAMP.T, autoRange=False, autoLevels=False, levels=(0, 1))
 
-    def test_changing_selector_recolours_displayed_frame_without_stream(self):
-        cfg, path = _make_cfg(self._tmp.name)
-        main = _make_live_view(cfg)
+    def _live_view(self, cfg=None):
+        main = _make_live_view(self.cfg if cfg is None else cfg)
         self.addCleanup(_dispose, main)
+        return main
+
+    def test_changing_selector_recolours_frame_and_persists_in_ui_store(self):
+        main = self._live_view()
         self._show_frame(main)
         image_item = main.image_view.getImageItem()
 
@@ -124,48 +166,67 @@ class LiveViewColormapTests(unittest.TestCase):
 
         main.colormap_combo.setCurrentText("Viridis")
         _assert_rgb_close(self, _mid_pixel_rgb(image_item), _expected_rgb("viridis"))
-
         # The next live frame keeps the selection.
         self._show_frame(main)
         _assert_rgb_close(self, _mid_pixel_rgb(image_item), _expected_rgb("viridis"))
 
-        saved = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["display"], {LIVE_VIEW_COLORMAP_KEY: "viridis"})
+        self.assertEqual(self.stored("live_view"), "viridis")
+        self.assertNotIn("display", json.loads(self.path.read_text(encoding="utf-8")))
+        self.restart()
+        self.assertEqual(self._live_view(self.reload_cfg()).colormap_combo.currentText(),
+                         "Viridis")
 
-    def test_saved_colormap_is_applied_on_startup(self):
-        cfg, _ = _make_cfg(self._tmp.name, display={LIVE_VIEW_COLORMAP_KEY: "magma"})
-        main = _make_live_view(cfg)
+    def test_no_display_section_and_no_config_are_fine(self):
+        self.assertEqual(self._live_view().colormap_combo.currentText(), "Gray")
+        self.assertEqual(self._live_view(cfg=SimpleNamespace(config={})).colormap_combo
+                         .currentText(), "Gray")
+        self.assertIsNone(self.stored("live_view"))
+
+
+class LiveViewMigrationTests(_StoreTest):
+    display = {LIVE_VIEW_COLORMAP_KEY: "magma", ZFE_COLORMAP_KEY: "plasma"}
+
+    def test_old_value_is_read_once_then_the_ui_store_rules(self):
+        main = _make_live_view(self.cfg)
         self.addCleanup(_dispose, main)
         self.assertEqual(main.colormap_combo.currentText(), "Magma")
-        self._show_frame(main)
+        main.image_view.setImage(_RAMP.T, autoRange=False, autoLevels=False, levels=(0, 1))
         _assert_rgb_close(
-            self, _mid_pixel_rgb(main.image_view.getImageItem()), _expected_rgb("magma")
-        )
+            self, _mid_pixel_rgb(main.image_view.getImageItem()), _expected_rgb("magma"))
+        self.assertEqual(self.stored("live_view"), "magma")   # migrated
+
+        main.colormap_combo.setCurrentText("Turbo")
+        self.restart()
+        again = _make_live_view(self.reload_cfg())
+        self.addCleanup(_dispose, again)
+        # The UI store wins over the (unchanged) setupInfo.json entry.
+        self.assertEqual(again.colormap_combo.currentText(), "Turbo")
+        self.assertEqual(
+            json.loads(self.path.read_text(encoding="utf-8"))["display"], self.display)
 
 
-class ZeroFieldColormapTests(unittest.TestCase):
-    """A fresh ZeroFieldWindow and config file per test."""
+class ZeroFieldColormapTests(_StoreTest):
+    display = {ZFE_COLORMAP_KEY: "plasma"}
 
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.cfg, self.path = _make_cfg(self._tmp.name, display={ZFE_COLORMAP_KEY: "plasma"})
-        self.window = ZeroFieldWindow(
-            hardware_manager=SimpleNamespace(cfg=self.cfg),
+    def _window(self, cfg=None):
+        window = ZeroFieldWindow(
+            hardware_manager=SimpleNamespace(cfg=self.cfg if cfg is None else cfg),
             hardware={"magnet": None},
             camera=None,
             acquisition_state_getter=lambda: None,
         )
-        self.addCleanup(_dispose, self.window)
+        self.addCleanup(_dispose, window)
+        return window
 
-    def test_shared_list_matches_zero_field_reference(self):
-        combo = self.window.widget.colormap_combo
+    def test_shared_list(self):
+        combo = self._window().widget.colormap_combo
         self.assertEqual([combo.itemText(i) for i in range(combo.count())], COLORMAP_NAMES)
 
-    def test_loads_saved_value_and_saves_change_and_recolours_current_image(self):
-        window = self.window
+    def test_migrates_old_value_saves_change_in_ui_store_and_recolours(self):
+        window = self._window()
         combo = window.widget.colormap_combo
-        self.assertEqual(combo.currentText(), "Plasma")
+        self.assertEqual(combo.currentText(), "Plasma")          # from setupInfo, once
+        self.assertEqual(self.stored("zfe"), "plasma")
 
         # An image already on screen, no scan running.
         window._current_display_image = _RAMP
@@ -175,38 +236,59 @@ class ZeroFieldColormapTests(unittest.TestCase):
 
         combo.setCurrentText("Inferno")
         _assert_rgb_close(self, _mid_pixel_rgb(image_item), _expected_rgb("inferno"))
-        saved = json.loads(self.path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["display"][ZFE_COLORMAP_KEY], "inferno")
-        self.assertEqual(load_colormap(self.cfg, ZFE_COLORMAP_KEY), "Inferno")
+        self.assertEqual(self.stored("zfe"), "inferno")
+        self.restart()
+        self.assertEqual(self._window(self.reload_cfg()).widget.colormap_combo.currentText(),
+                         "Inferno")
+
+    def test_without_display_section(self):
+        other = Path(self._tmp.name) / "no_display"
+        other.mkdir()
+        cfg, path = _make_cfg(other)                  # no "display" section
+        before = _sha256(path)
+        window = self._window(cfg=cfg)
+        self.addCleanup(lambda: self.assertEqual(_sha256(path), before))
+        self.assertEqual(window.widget.colormap_combo.currentText(), "Gray")
+        window.widget.colormap_combo.setCurrentText("Bone")
+        self.assertEqual(self.stored("zfe"), "bone")
 
 
-class DisplaySectionTextTests(unittest.TestCase):
-    def test_missing_or_unknown_value_defaults_to_gray(self):
-        self.assertEqual(load_colormap(None, ZFE_COLORMAP_KEY), "Gray")
-        self.assertEqual(load_colormap(SimpleNamespace(config={}), ZFE_COLORMAP_KEY), "Gray")
-        cfg = SimpleNamespace(config={"display": {ZFE_COLORMAP_KEY: "jet"}})
-        self.assertEqual(load_colormap(cfg, ZFE_COLORMAP_KEY), "Gray")
+class LoadViewColormapTests(_StoreTest):
+    display = {ZFE_COLORMAP_KEY: "gray_r", LIVE_VIEW_COLORMAP_KEY: "jet"}
 
-    def test_adding_and_updating_leaves_rest_of_file_untouched(self):
-        added = update_display_text(_CONFIG_TEXT, ZFE_COLORMAP_KEY, "gray")
-        body = _CONFIG_TEXT[: _CONFIG_TEXT.rindex("}")].rstrip()
-        self.assertTrue(added.startswith(body))
-        self.assertEqual(json.loads(added)["display"], {ZFE_COLORMAP_KEY: "gray"})
+    def test_legacy_value_read_only_and_unknown_values_ignored(self):
+        self.assertEqual(legacy_colormap(self.cfg, ZFE_COLORMAP_KEY), "Gray (inverted)")
+        self.assertIsNone(legacy_colormap(self.cfg, LIVE_VIEW_COLORMAP_KEY))   # "jet"
+        self.assertIsNone(legacy_colormap(None, ZFE_COLORMAP_KEY))
+        self.assertIsNone(legacy_colormap(SimpleNamespace(config={}), ZFE_COLORMAP_KEY))
+        self.assertEqual(load_view_colormap("live_view", cfg=self.cfg,
+                                            legacy_key=LIVE_VIEW_COLORMAP_KEY), "Gray")
+        self.assertIsNone(self.stored("live_view"))
 
-        second = update_display_text(added, LIVE_VIEW_COLORMAP_KEY, "gray")
-        changed = update_display_text(second, ZFE_COLORMAP_KEY, "magma")
-        self.assertTrue(changed.startswith(body))
-        self.assertEqual(
-            json.loads(changed)["display"],
-            {ZFE_COLORMAP_KEY: "magma", LIVE_VIEW_COLORMAP_KEY: "gray"},
-        )
-        # Only the one value differs.
-        self.assertEqual(changed.replace('"magma"', '"gray"'), second)
+    def test_migration_happens_once(self):
+        self.assertEqual(load_view_colormap("zfe", cfg=self.cfg, legacy_key=ZFE_COLORMAP_KEY),
+                         "Gray (inverted)")
+        save_view_colormap("zfe", "Hot")
+        # setupInfo still says gray_r; the store now decides.
+        self.assertEqual(load_view_colormap("zfe", cfg=self.cfg, legacy_key=ZFE_COLORMAP_KEY),
+                         "Hot")
 
-    def test_non_object_display_section_is_replaced_by_full_rewrite(self):
-        text = '{"a": 1, "display": "oops"}'
-        result = json.loads(update_display_text(text, ZFE_COLORMAP_KEY, "gray"))
-        self.assertEqual(result, {"a": 1, "display": {ZFE_COLORMAP_KEY: "gray"}})
+    def test_unknown_stored_value_gives_default(self):
+        QSettings(self.ini, QSettings.Format.IniFormat).setValue("display/zfe/colormap", "jet")
+        self.restart()
+        self.assertEqual(load_view_colormap("zfe", cfg=self.cfg, legacy_key=ZFE_COLORMAP_KEY),
+                         "Gray")
+
+    def test_without_persistence_nothing_is_stored_and_old_value_still_used(self):
+        cs.disable_state_persistence()
+        self.assertEqual(load_view_colormap("zfe", cfg=self.cfg, legacy_key=ZFE_COLORMAP_KEY),
+                         "Gray (inverted)")
+        save_view_colormap("zfe", "Hot")
+        self.assertIsNone(self.stored("zfe"))
+
+    def test_module_has_no_setupinfo_writer(self):
+        for name in ("save_colormap", "update_display_text", "_write_atomically"):
+            self.assertFalse(hasattr(display_settings, name), name)
 
 
 if __name__ == "__main__":

@@ -43,12 +43,12 @@ from gui.display_settings import (  # noqa: E402
     COLORMAP_NAMES,
     COLORMAPS,
     DIVERGING_COLORMAPS,
-    LIVE_VIEW_COLORMAP_KEY,
     ZFE_COLORMAP_KEY,
     colormap_for,
     colormap_key,
-    load_colormap,
-    save_colormap,
+    legacy_colormap,
+    load_view_colormap,
+    save_view_colormap,
 )
 from gui.widgets import collapsible_section as cs  # noqa: E402
 from gui.widgets.collapsible_section import CollapsibleSection  # noqa: E402
@@ -355,22 +355,17 @@ class ColormapListTests(unittest.TestCase):
                              ("MAGMA", "Magma"), ("gray_r", "Gray (inverted)"),
                              ("rdbu", "RdBu (diverging)")):
             cfg = SimpleNamespace(config={"display": {"k": stored}})
-            self.assertEqual(load_colormap(cfg, "k"), text)
+            self.assertEqual(legacy_colormap(cfg, "k"), text)
 
-    def test_setupinfo_save_stores_matplotlib_name(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "setupInfo.json"
-            path.write_text(json.dumps({"display": {LIVE_VIEW_COLORMAP_KEY: "gray"}}),
-                            encoding="utf-8")
-            cfg = ConfigManager(str(path))
-            cfg.load()
-            for text, key in COLORMAPS:
-                save_colormap(cfg, LIVE_VIEW_COLORMAP_KEY, text)
-                saved = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["display"][LIVE_VIEW_COLORMAP_KEY], key)
-                reloaded = ConfigManager(str(path))
-                reloaded.load()
-                self.assertEqual(load_colormap(reloaded, LIVE_VIEW_COLORMAP_KEY), text)
+    def test_ui_store_keeps_matplotlib_name_for_every_map(self):
+        store = _UiStateFile(self)
+        settings = QSettings(store.path, QSettings.Format.IniFormat)
+        for text, key in COLORMAPS:
+            save_view_colormap("some_view", text)
+            settings.sync()
+            self.assertEqual(settings.value("display/some_view/colormap"), key)
+            store.enable()                                   # a restart
+            self.assertEqual(load_view_colormap("some_view"), text)
 
 
 def _combo_items(combo):
@@ -480,7 +475,7 @@ class AnalysisMapTests(unittest.TestCase):
 
 class ZeroFieldWindowTests(unittest.TestCase):
     def setUp(self):
-        cs.disable_state_persistence()
+        self.store = _UiStateFile(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "setupInfo.json"
@@ -521,8 +516,10 @@ class ZeroFieldWindowTests(unittest.TestCase):
                 _lut(widget.image_view.getHistogramWidget().item.gradient.colorMap()),
                 _lut(colormap_for(text)))
         widget.colormap_combo.setCurrentText("Hot")
+        # Kept in the UI-state store; setupInfo.json keeps its old entry.
         self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["display"],
-                         {ZFE_COLORMAP_KEY: "hot"})
+                         {ZFE_COLORMAP_KEY: "gray"})
+        self.store.enable()
         self.assertEqual(self._window().widget.colormap_combo.currentText(), "Hot")
 
 
@@ -536,6 +533,56 @@ def _header_height(section):
                  section.header_checkbox.sizeHint().height()
                  if section.header_checkbox is not None else 0)
     return header + margins.top() + margins.bottom()
+
+
+class RealAppColormapTests(unittest.TestCase):
+    """The real MainWindow(sim=True), started twice on one temporary UI-state
+    file: the live-view and Zero Field choices survive the restart, and the
+    real config/setupInfo.json (read at start) is never written."""
+
+    CONFIG = Path(__file__).resolve().parents[1] / "config" / "setupInfo.json"
+
+    def _hash(self):
+        import hashlib
+        return hashlib.sha256(self.CONFIG.read_bytes()).hexdigest()
+
+    def _start(self):
+        from gui.main_window import MainWindow
+        self.store.enable()
+        main = MainWindow(sim=True, frame_directory=self.frames)
+
+        def close():
+            with patch.object(QMessageBox, "question",
+                              return_value=QMessageBox.StandardButton.Yes):
+                main.close()
+            _destroy(main)
+        return main, close
+
+    def test_choices_survive_a_restart_and_config_is_not_written(self):
+        before = self._hash()
+        self.store = _UiStateFile(self)
+        self.frames = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.frames, True)
+        first, close = self._start()
+        try:
+            live = "Cividis" if first.colormap_combo.currentText() != "Cividis" else "Bone"
+            first.colormap_combo.setCurrentText(live)
+            first.open_zero_field_window()
+            zfe = first.zero_field_window.widget.colormap_combo
+            zfe_choice = "Seismic (diverging)" if zfe.currentText() != "Seismic (diverging)" \
+                else "Hot"
+            zfe.setCurrentText(zfe_choice)
+        finally:
+            close()
+        second, close = self._start()
+        try:
+            self.assertEqual(second.colormap_combo.currentText(), live)
+            second.open_zero_field_window()
+            self.assertEqual(
+                second.zero_field_window.widget.colormap_combo.currentText(), zfe_choice)
+        finally:
+            close()
+        self.assertEqual(self._hash(), before)
 
 
 class FoldedSectionTests(unittest.TestCase):

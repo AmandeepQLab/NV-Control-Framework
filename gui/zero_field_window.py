@@ -15,8 +15,9 @@ from PyQt6.QtWidgets import (
 
 from gui.display_settings import (
     ZFE_COLORMAP_KEY,
-    load_colormap,
-    save_colormap,
+    ZFE_VIEW_KEY,
+    load_view_colormap,
+    save_view_colormap,
     select_colormap,
 )
 from gui import zero_field_queue as queue_model
@@ -220,12 +221,14 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
         self.widget.colormap_combo.currentTextChanged.connect(
             self.handle_display_settings_changed
         )
-        # Persisted colormap (config display.zfe_colormap, default Gray).
+        # Remembered colormap (UI-state store, default Gray; the old
+        # setupInfo.json display.zfe_colormap is read once if none is stored).
         # Selected without emitting, so startup neither renders nor saves.
-        self._display_cfg = getattr(hardware_manager, "cfg", None)
         select_colormap(
             self.widget.colormap_combo,
-            load_colormap(self._display_cfg, ZFE_COLORMAP_KEY),
+            load_view_colormap(ZFE_VIEW_KEY,
+                               cfg=getattr(hardware_manager, "cfg", None),
+                               legacy_key=ZFE_COLORMAP_KEY),
         )
         self.widget.colormap_combo.currentTextChanged.connect(
             self._save_colormap
@@ -624,7 +627,7 @@ class ZeroFieldWindow(ConfirmCloseMixin, QMainWindow):
         self._render_displayed_image()
 
     def _save_colormap(self, name):
-        save_colormap(self._display_cfg, ZFE_COLORMAP_KEY, name)
+        save_view_colormap(ZFE_VIEW_KEY, name)
 
     def handle_fluorescence_update(self, fields, signals):
         """Display the cumulative raw fluorescence curve for this scan."""

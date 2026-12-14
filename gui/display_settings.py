@@ -1,23 +1,20 @@
 """Image-display colormaps: the shared list and where each view keeps its choice.
 
-The live view and the Zero Field image keep their colormap in the "display"
-section of setupInfo.json, each under its own key. The value stored is the
-matplotlib colormap name ("viridis", "gray_r", "RdBu"); the combo box shows
-the COLORMAPS text. Other views (lock-in camera, ODMR analysis map) keep
-theirs in the app's UI-state store (load_view_colormap()/save_view_colormap()).
+Every image view (live view, Zero Field image, lock-in image, ODMR analysis
+map) keeps its colormap in the app's UI-state store (QSettings, the
+registry or the INI file named by NV_CONTROL_UI_STATE_FILE) under
+"display/<view>/colormap": load_view_colormap() / save_view_colormap().
+The value stored is the matplotlib colormap name ("viridis", "gray_r",
+"RdBu"); the combo box shows the COLORMAPS text.
 
-Saving rewrites only the "display" section's text, so the rest of
-setupInfo.json (its formatting included) is left byte-for-byte intact. If
-that targeted edit can't be made safely, the whole file is re-serialised
-instead -- same content, normalised formatting.
+setupInfo.json is never written. Until 2026-12-14 the live view and the
+Zero Field image saved theirs there (display.live_view_colormap,
+display.zfe_colormap). Those entries are now only read, once, as the
+starting value when the UI-state key is missing (legacy_colormap()); the
+app works the same without them.
 """
 
-import json
 import logging
-import os
-import re
-import tempfile
-from pathlib import Path
 
 import pyqtgraph as pg
 from PyQt6.QtCore import Qt
@@ -47,6 +44,10 @@ COLORMAP_NAMES = [text for text, _ in COLORMAPS]
 DIVERGING_COLORMAPS = frozenset({"coolwarm", "RdBu", "seismic"})
 DEFAULT_COLORMAP = "Gray"
 
+# View keys in the UI-state store, and the setupInfo.json display.* keys
+# they used to be saved under (read once, see load_view_colormap()).
+LIVE_VIEW_KEY = "live_view"
+ZFE_VIEW_KEY = "zfe"
 LIVE_VIEW_COLORMAP_KEY = "live_view_colormap"
 ZFE_COLORMAP_KEY = "zfe_colormap"
 
@@ -102,23 +103,48 @@ def populate_colormap_combo(combo, tooltip=""):
             "data; use them with \"Symmetric around 0\" under Levels.")
 
 
-def load_view_colormap(view_key, default=DEFAULT_COLORMAP):
-    """Combo-box text remembered for an image view in the app's UI-state
-    store (QSettings; see collapsible_section.load_display_state), else
-    *default*. For views whose colormap is not in setupInfo.json."""
+def load_view_colormap(view_key, default=DEFAULT_COLORMAP, cfg=None, legacy_key=None):
+    """Combo-box text remembered for an image view in the UI-state store
+    (collapsible_section.load_display_state, key "display/<view>/colormap").
+
+    If nothing is stored yet and *legacy_key* is given, the value the view
+    used to keep in setupInfo.json (cfg.config["display"][legacy_key]) is
+    read -- read only -- and stored in the UI-state store, so it is the
+    starting value once and the file is not consulted again. Otherwise
+    *default*. Unknown values give *default*.
+    """
     from gui.widgets.collapsible_section import load_display_state
-    return colormap_text(load_display_state(f"{view_key}/colormap", "") or "") or default
+    stored = load_display_state(f"{view_key}/colormap", None)
+    if stored:
+        text = colormap_text(stored)
+        if text is not None:
+            return text
+        LOGGER.warning("Unknown colormap %r stored for %s; using %s.",
+                       stored, view_key, default)
+        return default
+    if legacy_key is not None:
+        text = legacy_colormap(cfg, legacy_key)
+        if text is not None:
+            LOGGER.info("Colormap for %s taken from setupInfo.json display.%s "
+                        "(%s); from now on kept in the UI-state store.",
+                        view_key, legacy_key, text)
+            save_view_colormap(view_key, text)
+            return text
+    return default
 
 
 def save_view_colormap(view_key, name):
+    """Remember a view's colormap in the UI-state store (a no-op unless the
+    app enabled persistence). Never writes setupInfo.json."""
     from gui.widgets.collapsible_section import save_display_state
     key = colormap_key(name)
     if key is not None:
         save_display_state(f"{view_key}/colormap", key)
 
 
-def load_colormap(cfg, key):
-    """Combo-box text for the saved colormap; "Gray" if absent or unknown.
+def legacy_colormap(cfg, key):
+    """Combo-box text of the old setupInfo.json display.<key> entry, or None
+    if it is absent or unknown. Read only.
 
     cfg is a ConfigManager (or None, e.g. in tests without a config).
     """
@@ -126,13 +152,13 @@ def load_colormap(cfg, key):
     try:
         stored = cfg.config["display"][key]
     except (AttributeError, KeyError, TypeError):
-        pass
+        return None
     if isinstance(stored, str):
         text = colormap_text(stored)
         if text is not None:
             return text
-        LOGGER.warning("Unknown colormap %r for display.%s; using Gray.", stored, key)
-    return DEFAULT_COLORMAP
+    LOGGER.warning("Unknown colormap %r in setupInfo.json display.%s; ignored.", stored, key)
+    return None
 
 
 def select_colormap(combo, name):
@@ -145,81 +171,3 @@ def select_colormap(combo, name):
         combo.setCurrentIndex(index)
     finally:
         combo.blockSignals(False)
-
-
-def save_colormap(cfg, key, name):
-    """Persist one display's colormap. Never raises: a failed save is logged."""
-    config_path = getattr(cfg, "config_path", None)
-    if config_path is None:
-        return
-    value = colormap_key(name) or name.lower()
-    config = getattr(cfg, "config", None)
-    if isinstance(config, dict):
-        display = config.setdefault("display", {})
-        if isinstance(display, dict):
-            display[key] = value
-    try:
-        path = Path(config_path)
-        with open(path, "r", encoding="utf-8", newline="") as handle:
-            text = handle.read()
-        _write_atomically(path, update_display_text(text, key, value))
-    except (OSError, ValueError) as error:
-        LOGGER.warning("Could not save display.%s to %s: %s", key, config_path, error)
-
-
-def update_display_text(text, key, value):
-    """Return text with display[key] = value, changing nothing else if possible."""
-    data = json.loads(text)
-    expected = json.loads(text)
-    if not isinstance(expected.get("display"), dict):
-        expected["display"] = {}
-    expected["display"][key] = value
-
-    try:
-        updated = _edit_display_text(text, data, key, value)
-        if json.loads(updated) == expected:
-            return updated
-    except (ValueError, IndexError):
-        pass
-    LOGGER.warning("Rewriting the config file in full to store display.%s.", key)
-    return json.dumps(expected, indent=4) + "\n"
-
-
-def _edit_display_text(text, data, key, value):
-    entry = f'"{key}": {json.dumps(value)}'
-    block = re.search(r'"display"\s*:\s*\{[^{}]*\}', text)
-    if isinstance(data.get("display"), dict) and block is not None:
-        body = block.group(0)
-        key_pattern = re.compile(r'("%s"\s*:\s*)"(?:[^"\\]|\\.)*"' % re.escape(key))
-        if key_pattern.search(body):
-            new_body = key_pattern.sub(
-                lambda match: match.group(1) + json.dumps(value), body, count=1
-            )
-        else:
-            opening = body.index("{") + 1
-            inner = body[opening:-1]
-            # Appended as the section's last member.
-            separator = "," if inner.strip() else ""
-            new_body = body[:opening] + inner.rstrip() + f"{separator}\n        {entry}\n    }}"
-        return text[: block.start()] + new_body + text[block.end():]
-
-    # No display section yet: append one as the root object's last member.
-    closing = text.rindex("}")
-    head = text[:closing].rstrip()
-    return head + f',\n    "display": {{\n        {entry}\n    }}\n' + text[closing:]
-
-
-def _write_atomically(path, text):
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=path.parent
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
