@@ -65,8 +65,8 @@ JSON_FIELDS = (
 PAGE_UNITS = {
     "I_mean": "10-bit counts (0-1023), time mean",
     "Q_mean": "10-bit counts (0-1023), time mean",
-    "I_bg": "10-bit counts, background time mean (LED modulation off, DC kept)",
-    "Q_bg": "10-bit counts, background time mean (LED modulation off, DC kept)",
+    "I_bg": "10-bit counts, background time mean (LED ModulationMode Off, DC kept)",
+    "Q_bg": "10-bit counts, background time mean (LED ModulationMode Off, DC kept)",
     "dI": "counts, I_mean - I_bg",
     "dQ": "counts, Q_mean - Q_bg",
     "R": "counts, sqrt(dI^2 + dQ^2)",

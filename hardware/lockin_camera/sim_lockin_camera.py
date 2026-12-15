@@ -16,6 +16,13 @@ Camera window, not the camera's physics):
   burst raises LockInTimeout, as the real camera's fetch() does.
 - Read-back like the real camera: with an External reference the actual
   frequency and frame rate read target x (1 + deviation).
+- The LED generator nodes like the real camera's: ranges (amplitude 1-100 %,
+  offset 0-100 %, frequency 1-135000 Hz; a write outside them raises the
+  camera's OutOfRange error) and SignalGeneratorModulationMode, whose Off
+  leaves only the constant offset (no modulation). With
+  modulation_mode_writable=False the mode node is read-only "On", as for a
+  camera without the node, so the driver's fallback can be tested.
+  led_writes logs every LED node write.
 - The buffer layout of the real camera: a burst is built as 2 x N Mono16
   parts (raw = 4 x the 10-bit value), all I frames then all Q frames, each
   with its chunk metadata (channel, frame number), and assembled by the
@@ -31,7 +38,9 @@ import time
 import numpy as np
 
 from hardware.lockin_camera.burst import LockInBurst, assemble_iq, planar_part_info
-from hardware.lockin_camera.heliCam_c4 import EXACT, UPPER_LIMIT, configured_text
+from hardware.lockin_camera.heliCam_c4 import (
+    EXACT, MODULATION_MODE_NODE, UPPER_LIMIT, configured_text, led_state_text,
+)
 from hardware.lockin_camera.settings import (
     FULL_SCALE,
     HALF_SCALE,
@@ -40,9 +49,12 @@ from hardware.lockin_camera.settings import (
     LockInCameraError,
     LockInSettings,
     LockInTimeout,
+    LED_NODES,
+    NodeLimits,
     frame_periods,
     no_reference_message,
     validate,
+    validate_led,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -53,13 +65,21 @@ DEFAULT_REFERENCE_CHANNEL = 4
 # Longest the simulator waits before reporting a missing reference, so
 # tests and --sim stay quick (the real camera waits the full timeout).
 SIM_TIMEOUT_WAIT_S = 0.2
+# The LED generator's node ranges (the real C4: SignalGeneratorAmplitude
+# minimum 1 %, measured at the rig as an OutOfRangeException for 0).
+SIM_LED_LIMITS = {
+    "amplitude_percent": NodeLimits(1.0, 100.0),
+    "offset_percent": NodeLimits(0.0, 100.0),
+    "frequency_hz": NodeLimits(1.0, 135_000.0),
+}
+_NODE_FIELDS = {node: name for name, node in LED_NODES.items()}
 
 
 class SimLockInCamera:
 
     def __init__(self, pulse_streamer=None, channel_map=None, shape=SENSOR_SHAPE,
                  seed=1, defaults=None, noise_counts=2.0, fixed_pattern_counts=6.0,
-                 dead_pixels=3, serial_number="sim"):
+                 dead_pixels=3, serial_number="sim", modulation_mode_writable=True):
         self.pulse_streamer = pulse_streamer
         self.channel_map = dict(channel_map or {})
         self.shape = tuple(shape)
@@ -81,6 +101,16 @@ class SimLockInCamera:
         self.closed = False
         self.close_problems = []
         self.bursts = 0
+        self.led_limits = dict(SIM_LED_LIMITS)
+        self.led_state = {}
+        self.led_writes = []
+        self.modulation_mode_writable = bool(modulation_mode_writable)
+        # LED generator node values.
+        self.led_nodes = {
+            "SignalGeneratorAmplitude": 10.0, "SignalGeneratorOffset": 20.0,
+            "SignalGeneratorFrequency": 1027.0, "LightControllerSource": "Off",
+            MODULATION_MODE_NODE: "Off" if self.modulation_mode_writable else "On",
+        }
 
     @property
     def connected(self):
@@ -95,6 +125,7 @@ class SimLockInCamera:
             self._connected = True
             self.closed = False
             self.led = LedSettings()
+            self._led_generator_off()  # as the driver at connect
             self.identity = {"model": "heliCam C4 (simulated)", "sensor": "S41U (simulated)",
                              "firmware": "1.11.0", "serial": self.serial_number,
                              "width": self.shape[1], "height": self.shape[0]}
@@ -109,10 +140,11 @@ class SimLockInCamera:
 
     def configure(self, settings: LockInSettings) -> dict:
         validate(settings)
+        validate_led(settings.led, self.led_limits)
         with self._lock:
             self._check()
             self.settings = settings
-            self.led = settings.led
+            self._apply_led(settings.led)
             factor = (1 + settings.expected_deviation_percent / 100.0) if settings.external else 1.0
             f_actual = settings.reference_frequency_hz * factor
             kind = UPPER_LIMIT if settings.external else EXACT
@@ -133,6 +165,9 @@ class SimLockInCamera:
                 "recording_trigger": settings.recording_trigger,
                 "recording_trigger_kind": RECORDING_TRIGGER_READ_BACK,
                 "temperatures_c": {"Mainboard": 41.0, "Optic": 35.0},
+                "led_modulation_mode": self.led_state.get("modulation_mode"),
+                "led_residual_amplitude_percent":
+                    self.led_state.get("residual_amplitude_percent"),
             }
             LOGGER.info("%s", configured_text(settings, self.read_back))
             return dict(self.read_back)
@@ -140,14 +175,87 @@ class SimLockInCamera:
     def read_temperatures(self):
         return {"Mainboard": 41.0, "Optic": 35.0}
 
+    # ---- LED generator nodes ----------------------------------------
+
+    def _write(self, name, value):
+        """One node write, refused like the real camera's."""
+        field_name = _NODE_FIELDS.get(name)
+        limit = self.led_limits.get(field_name) if field_name else None
+        if limit is not None and not limit.contains(value):
+            raise LockInCameraError(
+                f"OutOfRangeException in node '{name}' while calling SetValue({value:g}): "
+                f"Value {float(value):f} must be greater than or equal {limit.minimum:f} "
+                f"and less than or equal {limit.maximum:f}")
+        if name == MODULATION_MODE_NODE and not self.modulation_mode_writable:
+            raise LockInCameraError(f"AccessException in node '{name}': not writable")
+        self.led_nodes[name] = value
+        self.led_writes.append((name, value))
+
+    def led_modulation_mode(self):
+        return self.led_nodes[MODULATION_MODE_NODE]
+
+    def _apply_led(self, led: LedSettings):
+        """As HeliCamC4._apply_led: modulation off = ModulationMode Off,
+        amplitude not written; fallback to the amplitude minimum."""
+        self.led = led
+        if not led.enabled:
+            self._led_generator_off()
+            self.led_state = {"modulation_mode": self.led_modulation_mode(),
+                              "residual_amplitude_percent": None, "problem": None}
+            return dict(self.led_state)
+        validate_led(led, self.led_limits)
+        residual = problem = None
+        self._write("SignalGeneratorOffset", float(led.offset_percent))
+        if led.modulation:
+            self._write("SignalGeneratorAmplitude", float(led.amplitude_percent))
+            self._switch_modulation_on()
+        else:
+            try:
+                self._write(MODULATION_MODE_NODE, "Off")
+            except LockInCameraError as error:
+                problem = f"{MODULATION_MODE_NODE} not writable ({error})"
+                residual = self.led_limits["amplitude_percent"].minimum
+                self._write("SignalGeneratorAmplitude", float(residual))
+                self._switch_modulation_on()
+        self._write("SignalGeneratorFrequency", float(led.frequency_hz))
+        self._write("LightControllerSource", "SignalGenerator")
+        self.led_state = {"modulation_mode": self.led_modulation_mode(),
+                          "residual_amplitude_percent": residual, "problem": problem}
+        LOGGER.info("LED generator (simulated): %s", led_state_text(self.led_state))
+        if residual is not None:
+            LOGGER.warning("LED modulation could not be switched off (%s); the amplitude "
+                           "minimum %g %% is used, so a residual modulation remains",
+                           problem, residual)
+        return dict(self.led_state)
+
+    def _switch_modulation_on(self):
+        """As the driver: a read-only mode node is left as it is."""
+        if self.modulation_mode_writable:
+            self._write(MODULATION_MODE_NODE, "On")
+
+    def _led_generator_off(self):
+        if self.modulation_mode_writable:
+            self.led_nodes[MODULATION_MODE_NODE] = "Off"
+        self.led_nodes["LightControllerSource"] = "Off"
+
+    def _modulation_amplitude(self):
+        """The LED's modulation amplitude in % as the nodes stand (0 with the
+        generator off or ModulationMode Off: only the constant offset)."""
+        if (self.led_nodes["LightControllerSource"] != "SignalGenerator"
+                or self.led_nodes[MODULATION_MODE_NODE] != "On"):
+            return 0.0
+        return float(self.led_nodes["SignalGeneratorAmplitude"])
+
     def set_led(self, led: LedSettings):
+        validate_led(led, self.led_limits)
         with self._lock:
             self._check()
-            self.led = led
+            return self._apply_led(led)
 
     def led_off(self):
         with self._lock:
             self.led = LedSettings(enabled=False)
+            self._led_generator_off()
             return True
 
     def _external_reference_hz(self):
@@ -181,10 +289,12 @@ class SimLockInCamera:
             q = np.empty_like(i)
             i[:] = base
             q[:] = base
-            if self.led.enabled:
+            modulation = self._modulation_amplitude()
+            if modulation:
                 amplitude = (55.0 * settings.sensitivity / 0.05
-                             * self.led.amplitude_percent / 10.0 * settings.n_periods / 10.0)
-                phase = 2 * np.pi * (f_ref - self.led.frequency_hz) * t
+                             * modulation / 10.0 * settings.n_periods / 10.0)
+                led_hz = float(self.led_nodes["SignalGeneratorFrequency"])
+                phase = 2 * np.pi * (f_ref - led_hz) * t
                 i += (amplitude * np.cos(phase))[:, None, None]
                 q += (amplitude * np.sin(phase))[:, None, None]
             if self.noise_counts:
@@ -217,6 +327,7 @@ class SimLockInCamera:
             if self.closed:
                 return
             self.led = LedSettings(enabled=False)
+            self._led_generator_off()
             self._connected = False
             self.closed = True
             LOGGER.debug("Closed (simulated)")

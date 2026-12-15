@@ -1,8 +1,10 @@
 """Background subtraction for lock-in bursts (heliCam C4). GUI-free.
 
 A background is the per-pixel time mean of I and Q of one burst taken with
-the LED test module's modulation off (amplitude 0) but its DC level
-(Offset) kept: the C4's pixel offset depends on the total DC light on each
+the LED test module's modulation off (SignalGeneratorModulationMode Off,
+Heliotis manual 3.5.2.1: only the constant Offset remains; the camera
+refuses an amplitude below 1 %, so amplitude 0 is never written) but its DC
+level (Offset) kept: the C4's pixel offset depends on the total DC light on each
 pixel (Heliotis user manual 3.6.1.2), so the background must see the same
 DC light as the bursts it is subtracted from. Subtracting it from a
 burst's time means removes the offset FS/2 = 512 and the per-pixel fixed
@@ -82,8 +84,10 @@ def led_dc_level(settings):
 
 def background_led(led):
     """The LED settings for a background burst: the same LED, DC level
-    (Offset) kept, modulation amplitude 0. An LED that is off stays off."""
-    return replace(led, amplitude_percent=0.0) if led.enabled else led
+    (Offset) and frequency kept, modulation off (ModulationMode Off; the
+    amplitude is left as it is and not written). An LED that is off stays
+    off."""
+    return replace(led, modulation=False) if led.enabled else led
 
 
 def mismatch(background_settings, settings):
@@ -129,6 +133,11 @@ class LockInBackground:
     timestamp: datetime
     frames: int
     read_back: dict = field(default_factory=dict)
+    # SignalGeneratorModulationMode read back for the background burst, and
+    # the residual modulation amplitude (%) if the mode could not be
+    # switched off and the amplitude minimum was used instead (else None).
+    led_modulation_mode: str | None = None
+    residual_modulation_percent: float | None = None
 
     @property
     def shape(self):
@@ -148,8 +157,14 @@ class LockInBackground:
             "frames": int(self.frames),
             "shape": [int(v) for v in self.shape],
             "read_back": self.read_back,
-            "led": ("modulation off (amplitude 0) while the background was taken; "
-                    "DC level (offset) as in settings.led"),
+            "led": ("modulation off (SignalGeneratorModulationMode Off) while the "
+                    "background was taken; DC level (offset) and frequency as in "
+                    "settings.led" if self.residual_modulation_percent is None else
+                    "ModulationMode could not be switched off: the amplitude minimum "
+                    f"{self.residual_modulation_percent:g} % was used, so the background "
+                    "contains that residual modulation"),
+            "led_modulation_mode": self.led_modulation_mode,
+            "residual_modulation_percent": self.residual_modulation_percent,
         }
 
 
@@ -162,9 +177,13 @@ def time_means(i, q):
 def background_from(i, q, settings, when=None, read_back=None):
     """A LockInBackground from a burst's I and Q [frame, y, x]."""
     mean_i, mean_q = time_means(i, q)
+    read_back = dict(read_back or {})
     return LockInBackground(mean_i=mean_i, mean_q=mean_q, settings=_settings_dict(settings),
                             timestamp=when or datetime.now(), frames=int(np.asarray(i).shape[0]),
-                            read_back=dict(read_back or {}))
+                            read_back=read_back,
+                            led_modulation_mode=read_back.get("led_modulation_mode"),
+                            residual_modulation_percent=read_back.get(
+                                "led_residual_amplitude_percent"))
 
 
 def subtract(mean_i, mean_q, background: LockInBackground):

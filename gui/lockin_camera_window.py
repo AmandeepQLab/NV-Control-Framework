@@ -55,9 +55,10 @@ from gui.display_settings import (
 from hardware.lockin_camera.burst import part_layout_text
 from hardware.lockin_camera.heliCam_c4 import UPPER_LIMIT
 from hardware.lockin_camera.settings import (
-    BURST_FRAMES_MAX, BURST_FRAMES_MIN, COUPLINGS, REFERENCE_INPUTS,
-    REFERENCE_MAX_HZ, REFERENCE_SOURCES, LedSettings, LockInSettings,
-    frame_periods, recording_trigger_text, reference_text, validate,
+    BURST_FRAMES_MAX, BURST_FRAMES_MIN, COUPLINGS, LED_FIELD_TEXT, LED_NODES,
+    REFERENCE_INPUTS, REFERENCE_MAX_HZ, REFERENCE_SOURCES, LedSettings,
+    LockInSettings, frame_periods, led_problem, recording_trigger_text,
+    reference_text, validate,
 )
 from hardware.pulse_streamer.loop_sequence import frequency_hz, reference_period_ns
 
@@ -111,11 +112,15 @@ class BurstWorker(QObject):
     """configure() + acquire_burst() + analysis, off the GUI thread.
 
     background=True: the burst is taken with the LED test module's
-    modulation off (amplitude 0) and its DC level (offset) kept, since the
-    C4's pixel offset depends on the DC light (Heliotis manual 3.6.1.2);
-    the LED's previous settings are restored afterwards if it was on (also
-    when the burst fails), and the result is a background (per-pixel time
-    means) instead of a burst to show."""
+    modulation off (SignalGeneratorModulationMode Off; the amplitude is not
+    written, the camera refuses anything below 1 %) and its DC level
+    (offset) and frequency kept, since the C4's pixel offset depends on the
+    DC light (Heliotis manual 3.6.1.2). If the camera can't switch the mode
+    off, the driver uses the amplitude minimum and the background records
+    the residual. The LED's previous settings (and with them ModulationMode
+    On) are restored afterwards if it was on, also when the burst fails;
+    the mode is read back before, during and after. The result is a
+    background (per-pixel time means) instead of a burst to show."""
 
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
@@ -151,18 +156,32 @@ class BurstWorker(QObject):
             "settings": self.settings,
         }
 
+    def _modulation_mode(self):
+        reader = getattr(self.camera, "led_modulation_mode", None)
+        if not callable(reader):
+            return None
+        try:
+            return reader()
+        except Exception as error:
+            LOGGER.debug("ModulationMode not readable: %r", error)
+            return None
+
     def _background(self):
         restore = self.settings.led
         settings = replace(self.settings, led=bgmod.background_led(restore))
+        previous_mode = self._modulation_mode()
         error = None
+        read_back = {}
         try:
             read_back = self.camera.configure(settings)
             burst = self.camera.acquire_burst(settings.fetch_timeout_s)
         except Exception as exc:
             error = exc
+        restored_mode = None
         if restore.enabled:
             try:
                 self.camera.set_led(restore)
+                restored_mode = self._modulation_mode()
             except Exception as led_error:
                 LOGGER.error("Restoring the LED settings after the background failed: %r",
                              led_error)
@@ -170,6 +189,10 @@ class BurstWorker(QObject):
                     error = RuntimeError(
                         f"Background taken, but the LED's modulation could not be "
                         f"restored: {led_error}")
+        LOGGER.info("Lock-in background: LED ModulationMode %s before, %s during the "
+                    "background burst, %s after restoring", previous_mode,
+                    read_back.get("led_modulation_mode"),
+                    restored_mode if restore.enabled else "(LED off, nothing to restore)")
         if error is not None:
             raise error
         return {
@@ -177,6 +200,8 @@ class BurstWorker(QObject):
             "background": bgmod.background_from(burst.i, burst.q, settings,
                                                 read_back=read_back),
             "led_restored": restore.enabled,
+            "previous_mode": previous_mode,
+            "restored_mode": restored_mode,
             "settings": settings,
         }
 
@@ -208,6 +233,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self._phase_colormap, self.phase_colormap_name = cyclic_colormap()
         defaults = getattr(self.camera, "defaults", None) or LockInSettings()
         self._build(defaults)
+        self._apply_led_limits()
         self._loop_timer = QTimer(self)
         self._loop_timer.setInterval(1000)
         self._loop_timer.timeout.connect(self._check_loop)
@@ -241,9 +267,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.take_background_button = QPushButton("Take background (modulation off)")
         self.take_background_button.setToolTip(
             "Take one burst with the settings below but the LED test module's modulation "
-            "off (amplitude 0): its DC level (Offset) stays on, because the C4's pixel "
-            "offset depends on the total DC light on each pixel (Heliotis manual "
-            "3.6.1.2). The LED's settings are restored afterwards. The per-pixel time "
+            "off (SignalGeneratorModulationMode Off): its DC level (Offset) and "
+            "frequency stay, because the C4's pixel offset depends on the total DC light "
+            "on each pixel (Heliotis manual 3.6.1.2). If the camera can't switch the "
+            "mode off, the smallest amplitude it accepts is used and a warning says the "
+            "background contains that residual modulation. The LED's previous settings "
+            "are restored afterwards (also if the burst fails). The per-pixel time "
             "means of I and Q are kept as the background. Bursts taken with the same "
             "lock-in settings (reference, frequency, periods/frame, sensitivity, "
             "coupling) and the same LED DC level then also show I/Q minus the "
@@ -573,6 +602,23 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self._refresh_expected_beat()
         self._update_background_ui()
 
+    def _apply_led_limits(self):
+        """Clamp the LED spin boxes to the camera's node ranges (read at
+        connect), so e.g. the amplitude can't go below the camera's 1 %."""
+        limits = getattr(self.camera, "led_limits", None) or {}
+        for name, spin in (("amplitude_percent", self.led_amplitude_spin),
+                           ("offset_percent", self.led_offset_spin),
+                           ("frequency_hz", self.led_frequency_spin)):
+            limit = limits.get(name)
+            if limit is None:
+                continue
+            spin.setRange(limit.minimum, limit.maximum)
+            if limit.increment:
+                spin.setSingleStep(limit.increment)
+            unit = LED_FIELD_TEXT[name][1]
+            spin.setToolTip(f"{spin.toolTip()} Camera range {limit.minimum:g}-"
+                            f"{limit.maximum:g} {unit} ({LED_NODES[name]}).")
+
     def _loop_button_text(self):
         channel = "?" if self.reference_channel is None else self.reference_channel
         return f"Run reference on ch{channel}"
@@ -795,6 +841,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         except ValueError as error:
             QMessageBox.critical(self, "Invalid lock-in settings", str(error))
             return False
+        problem = led_problem(settings.led, getattr(self.camera, "led_limits", None))
+        if problem:
+            QMessageBox.critical(self, "Invalid LED settings", problem)
+            return False
         try:
             pulse_streamer_use.claim(self.pulse, OWNER)
         except pulse_streamer_use.PulseStreamerBusy as error:
@@ -845,10 +895,15 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         if result.get("kind") == "background":
             self.background = result["background"]
             bg = self.background
-            self.status_label.setText(
-                f"Background taken: {bg.frames} frames"
-                + (", LED modulation off (DC kept), LED settings restored."
-                   if result.get("led_restored") else ", LED off."))
+            if not result.get("led_restored"):
+                led = ", LED off."
+            elif bg.residual_modulation_percent is not None:
+                led = (f", LED modulation NOT off (residual {bg.residual_modulation_percent:g} %),"
+                       f" LED settings restored (ModulationMode {result.get('restored_mode')}).")
+            else:
+                led = (f", LED ModulationMode {bg.led_modulation_mode} (DC kept), LED settings "
+                       f"restored (ModulationMode {result.get('restored_mode')}).")
+            self.status_label.setText(f"Background taken: {bg.frames} frames{led}")
             LOGGER.info("Lock-in background taken (%s)", bgmod.settings_text(bg.settings))
             self._update_background_ui()
             self._show_image()
@@ -1035,6 +1090,11 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         bg = self.background
         self.background_label.setText(bg.label_text() if bg else NO_BACKGROUND_TEXT)
         warnings = []
+        if bg is not None and bg.residual_modulation_percent is not None:
+            warnings.append(
+                f"⚠ The background contains a residual LED modulation of "
+                f"{bg.residual_modulation_percent:g} % (ModulationMode could not be "
+                "switched off; the camera's minimum amplitude was used).")
         if bg is not None:
             current = self.background_problem()
             if current:

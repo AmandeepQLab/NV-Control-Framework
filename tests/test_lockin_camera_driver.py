@@ -3,7 +3,9 @@
 Covers: only diaphus.cti loaded, opening by serial, identity, the feature
 write order (internal and external), refusal before writing, read-back
 labelling (External values are upper limits), the burst conversion and
-shape, the "no reference on FI2?" timeout, LED control and an idempotent
+shape, the "no reference on FI2?" timeout, LED control (node ranges read at
+connect, out-of-range values refused before writing, ModulationMode Off for
+the background and the fallback to the amplitude minimum) and an idempotent
 close that runs every step.
 
 Bursts: the fake camera delivers what the real one does (rig, 2026-12-03):
@@ -16,6 +18,7 @@ import os
 import tempfile
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,6 +26,7 @@ import numpy as np
 from hardware.lockin_camera.heliCam_c4 import (
     EXACT, UPPER_LIMIT, HeliCamC4, discard_frames_for, read_back_text,
 )
+from hardware.lockin_camera.settings import NodeLimits
 from hardware.lockin_camera.burst import (
     INTERLEAVED, OTHER, PLANAR, SOURCE_ASSUMED, SOURCE_CHUNK, part_layout_text,
 )
@@ -51,6 +55,13 @@ class Node:
     def value(self, value):
         if self._name in self._fail_writes:
             raise self._fail_writes[self._name]
+        limits = FakeNodeMap.LIMITS.get(self._name)
+        if limits and not limits[0] <= value <= limits[1]:
+            # As the real C4 (rig, 2026-12-15).
+            raise RuntimeError(
+                f"OutOfRangeException in node '{self._name}' while calling "
+                f"SetValue({value:g}): Value {value:f} must be greater than or equal "
+                f"{limits[0]:f}")
         self._log.append((self._name, value))
         self._value = value
 
@@ -89,6 +100,13 @@ class FakeNodeMap:
         "DeviceTemperature": 40.5,
     }
 
+    # LED generator node ranges (min, max, increment or None), as the C4.
+    LIMITS = {
+        "SignalGeneratorAmplitude": (1.0, 100.0, None),
+        "SignalGeneratorOffset": (0.0, 100.0, 0.1),
+        "SignalGeneratorFrequency": (1.0, 135000.0, None),
+    }
+
     CHUNK_NODES = ("ChunkPartCount", "ChunkPartType", "ChunkPartFrameNo")
     # One value per TriggerSelector entry, as on the camera.
     SELECTED_NODES = ("TriggerMode", "TriggerSource")
@@ -101,9 +119,14 @@ class FakeNodeMap:
         object.__setattr__(self, "chunk_part_count", None)
         object.__setattr__(self, "fail_writes", {})
         object.__setattr__(self, "fail_reads", {})
+        # Node names that don't exist, and nodes reporting read-only access.
+        object.__setattr__(self, "missing", set())
+        object.__setattr__(self, "read_only", set())
 
     def __getattr__(self, name):
         nodes = object.__getattribute__(self, "nodes")
+        if name in object.__getattribute__(self, "missing"):
+            raise AttributeError(f"node {name} not found")
         if name in self.CHUNK_NODES:
             return ChunkNode(self, name)
         if name in self.SELECTED_NODES:
@@ -118,7 +141,16 @@ class FakeNodeMap:
             if name == "DeviceTemperatureSelector":
                 nodes[name].entries = [SimpleNamespace(symbolic="Mainboard"),
                                        SimpleNamespace(symbolic="Optic")]
-        return nodes[name]
+            if name in self.LIMITS:
+                node = nodes[name]
+                node.min, node.max, increment = self.LIMITS[name]
+                if increment is not None:
+                    node.inc = increment
+        node = nodes[name]
+        if name in object.__getattribute__(self, "read_only"):
+            # GenICam INode.get_access_mode(): RO = 3.
+            node.node = SimpleNamespace(get_access_mode=lambda: 3)
+        return node
 
     def writes(self):
         return [entry for entry in self.log if entry[1] != "execute"]
@@ -298,6 +330,83 @@ class DriverTests(unittest.TestCase):
         self.assertIn(("LightControllerSource", "Off"), camera.node_map.writes())
         self.assertEqual(rb["reference_frequency_kind"], EXACT)
         self.assertEqual(rb["temperatures_c"], {"Mainboard": 40.5, "Optic": 40.5})
+
+    # ---- LED generator ---------------------------------------------------
+
+    def _led_driver(self):
+        driver, _, camera = self._driver()
+        driver.connect()
+        camera.node_map.log.clear()
+        return driver, camera.node_map
+
+    def test_led_ranges_read_at_connect(self):
+        driver, _ = self._led_driver()
+        self.assertEqual(driver.led_limits["amplitude_percent"], NodeLimits(1.0, 100.0, None))
+        self.assertEqual(driver.led_limits["offset_percent"], NodeLimits(0.0, 100.0, 0.1))
+        self.assertEqual(driver.led_limits["frequency_hz"], NodeLimits(1.0, 135000.0, None))
+
+    def test_background_led_switches_modulation_mode_off_and_never_writes_amplitude(self):
+        driver, nm = self._led_driver()
+        led = LedSettings(enabled=True, frequency_hz=1037.0, amplitude_percent=10.0,
+                          offset_percent=30.0, modulation=False)
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "INFO") as logs:
+            rb = driver.configure(LockInSettings(settle_s=0, led=led))
+        writes = nm.writes()
+        names = [name for name, _ in writes]
+        self.assertIn(("SignalGeneratorModulationMode", "Off"), writes)
+        self.assertNotIn("SignalGeneratorAmplitude", names)
+        self.assertIn(("SignalGeneratorOffset", 30.0), writes)
+        self.assertIn(("SignalGeneratorFrequency", 1037.0), writes)
+        self.assertIn(("LightControllerSource", "SignalGenerator"), writes)
+        self.assertEqual(rb["led_modulation_mode"], "Off")          # read back
+        self.assertIsNone(rb["led_residual_amplitude_percent"])
+        self.assertTrue(any("ModulationMode Off (read back)" in line for line in logs.output))
+        # Restoring the previous settings: amplitude and ModulationMode On.
+        nm.log.clear()
+        state = driver.set_led(replace(led, modulation=True))
+        self.assertEqual(nm.writes()[:4], [("SignalGeneratorOffset", 30.0),
+                                           ("SignalGeneratorAmplitude", 10.0),
+                                           ("LightControllerSelector", "LightController0"),
+                                           ("SignalGeneratorModulationMode", "On")])
+        self.assertEqual(state["modulation_mode"], "On")
+
+    def _fallback(self, driver, nm, expected_mode):
+        led = LedSettings(enabled=True, amplitude_percent=10.0, modulation=False)
+        with self.assertLogs("hardware.lockin_camera.heliCam_c4", "WARNING") as logs:
+            state = driver.set_led(led)
+        writes = nm.writes()
+        self.assertIn(("SignalGeneratorAmplitude", 1.0), writes)     # the node minimum
+        self.assertNotIn(("SignalGeneratorAmplitude", 0.0), writes)
+        self.assertNotIn(("SignalGeneratorModulationMode", "Off"), writes)
+        self.assertEqual(state["residual_amplitude_percent"], 1.0)
+        self.assertEqual(state["modulation_mode"], expected_mode)
+        self.assertTrue(any("residual modulation" in line for line in logs.output))
+
+    def test_fallback_when_modulation_mode_is_read_only(self):
+        driver, nm = self._led_driver()
+        nm.read_only.add("SignalGeneratorModulationMode")
+        nm.SignalGeneratorModulationMode._value = "On"
+        self._fallback(driver, nm, "On")
+
+    def test_fallback_when_modulation_mode_is_missing(self):
+        driver, nm = self._led_driver()
+        nm.missing.add("SignalGeneratorModulationMode")
+        self._fallback(driver, nm, None)
+
+    def test_out_of_range_led_values_refused_before_any_write(self):
+        driver, nm = self._led_driver()
+        for led in (LedSettings(enabled=True, amplitude_percent=0.0),
+                    LedSettings(enabled=True, offset_percent=101.0),
+                    LedSettings(enabled=True, frequency_hz=0.5)):
+            with self.assertRaises(ValueError) as caught:
+                driver.set_led(led)
+            self.assertIn("outside the camera's range", str(caught.exception))
+            with self.assertRaises(ValueError):
+                driver.configure(LockInSettings(settle_s=0, led=led))
+        self.assertEqual(nm.writes(), [])
+        # With the modulation off the amplitude isn't written, so not checked.
+        driver.set_led(LedSettings(enabled=True, amplitude_percent=0.0, modulation=False))
+        self.assertNotIn("SignalGeneratorAmplitude", [n for n, _ in nm.writes()])
 
     def test_configure_external_reads_upper_limits(self):
         driver, _, camera = self._driver()

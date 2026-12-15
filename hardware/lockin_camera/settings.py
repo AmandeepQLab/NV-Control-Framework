@@ -80,6 +80,70 @@ class LedSettings:
     frequency_hz: float = 1027.0
     amplitude_percent: float = 10.0
     offset_percent: float = 20.0
+    # False: SignalGeneratorModulationMode Off, "the oscillating portion is
+    # disabled such that only a constant, non-zero Offset remains" (Heliotis
+    # user manual 3.5.2.1); the amplitude is then not written. Used for the
+    # background burst. The camera refuses an amplitude below 1 %, so an
+    # amplitude of 0 can never switch the modulation off.
+    modulation: bool = True
+
+
+# The LED generator's nodes, per LedSettings field (their ranges are read
+# from the camera at connect: NodeLimits).
+LED_NODES = {
+    "amplitude_percent": "SignalGeneratorAmplitude",
+    "offset_percent": "SignalGeneratorOffset",
+    "frequency_hz": "SignalGeneratorFrequency",
+}
+LED_FIELD_TEXT = {
+    "amplitude_percent": ("LED amplitude", "%"),
+    "offset_percent": ("LED offset", "%"),
+    "frequency_hz": ("LED frequency", "Hz"),
+}
+
+
+@dataclass(frozen=True)
+class NodeLimits:
+    """A camera node's range as the camera reports it (min, max, and the
+    increment if the node has one)."""
+
+    minimum: float
+    maximum: float
+    increment: float | None = None
+
+    def contains(self, value) -> bool:
+        return self.minimum <= float(value) <= self.maximum
+
+
+def led_problem(led: LedSettings, limits: dict | None) -> str | None:
+    """Why *led* can't be written to a camera with these node *limits*
+    ({LedSettings field: NodeLimits}), or None. Only fields that would be
+    written are checked: nothing with the LED off, no amplitude with the
+    modulation off."""
+    if not led.enabled or not limits:
+        return None
+    fields = ["offset_percent", "frequency_hz"]
+    if led.modulation:
+        fields.insert(0, "amplitude_percent")
+    for name in fields:
+        limit = limits.get(name)
+        value = getattr(led, name)
+        if limit is None:
+            continue
+        if not math.isfinite(float(value)) or not limit.contains(value):
+            text, unit = LED_FIELD_TEXT[name]
+            return (f"{text} {value:g} {unit} is outside the camera's range "
+                    f"{limit.minimum:g}-{limit.maximum:g} {unit} ({LED_NODES[name]}); "
+                    "not sent to the camera.")
+    return None
+
+
+def validate_led(led: LedSettings, limits: dict | None) -> None:
+    """Raise ValueError (nothing is written) for an LED setting outside the
+    camera's node ranges."""
+    problem = led_problem(led, limits)
+    if problem:
+        raise ValueError(problem)
 
 
 @dataclass(frozen=True)

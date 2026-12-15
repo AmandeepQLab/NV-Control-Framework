@@ -40,16 +40,19 @@ from hardware.lockin_camera.burst import (
     part_layout_text,
 )
 from hardware.lockin_camera.settings import (
+    LED_NODES,
     LedSettings,
     LockInCameraError,
     LockInSettings,
     LockInTimeout,
+    NodeLimits,
     RECORDING_TRIGGER_READ_BACK,
     RECORDING_TRIGGER_REQUESTED,
     no_reference_message,
     recording_trigger_text,
     reference_text,
     validate,
+    validate_led,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -63,6 +66,46 @@ _DISCARD_FIRMWARE = (1, 9, 2)
 EXACT = "exact (configured)"
 UPPER_LIMIT = ("upper limit, not measured: target x (1 + deviation) "
                "with an External reference")
+
+MODULATION_MODE_NODE = "SignalGeneratorModulationMode"
+# GenICam EAccessMode values that allow a write (WO = 2, RW = 4).
+_WRITABLE_ACCESS_MODES = (2, 4)
+
+
+def node_writable(node):
+    """False if *node* reports an access mode that can't be written; True
+    if writable or if it reports none (the write then decides)."""
+    for target in (node, getattr(node, "node", None)):
+        getter = getattr(target, "get_access_mode", None)
+        if callable(getter):
+            try:
+                return int(getter()) in _WRITABLE_ACCESS_MODES
+            except Exception:
+                return False
+    return True
+
+
+def read_node_limits(node) -> NodeLimits:
+    """min / max (and the increment, if the node has one) of a numeric node.
+    Raises if min or max can't be read."""
+    minimum, maximum = float(node.min), float(node.max)
+    increment = None
+    try:
+        value = node.inc
+        increment = float(value) if value else None
+    except Exception:  # float nodes without an increment raise
+        increment = None
+    return NodeLimits(minimum, maximum, increment)
+
+
+def led_state_text(state: dict) -> str:
+    """"ModulationMode Off (read back)" etc., for logs and the window."""
+    mode = state.get("modulation_mode")
+    text = f"ModulationMode {mode if mode is not None else '?'} (read back)"
+    if state.get("residual_amplitude_percent") is not None:
+        text += (f", residual modulation {state['residual_amplitude_percent']:g} % "
+                 f"(the amplitude minimum; {state.get('problem')})")
+    return text
 
 
 def _version_tuple(text):
@@ -110,6 +153,14 @@ class HeliCamC4:
         self.read_back = {}
         # Why part chunk data couldn't be enabled (None: enabled).
         self.part_chunks_problem = None
+        # Ranges of the LED generator nodes, read at connect
+        # ({LedSettings field: NodeLimits}; a field whose node can't report
+        # its range is missing), and the LED generator's state after the last
+        # LED write: modulation_mode (read back), residual_amplitude_percent
+        # (not None when ModulationMode could not be switched off and the
+        # amplitude minimum was used instead), problem.
+        self.led_limits = {}
+        self.led_state = {}
         self.close_problems = []
         self.closed = False
 
@@ -162,6 +213,7 @@ class HeliCamC4:
                 # A previous client (heliViewer) may have left the LED test
                 # generator running.
                 self._led_off(nm)
+                self.led_limits = self._read_led_limits(nm)
             except Exception:
                 self._release_quietly()
                 raise
@@ -228,6 +280,7 @@ class HeliCamC4:
         (ValueError) before writing anything if a setting is out of range
         or would exceed the frame rate."""
         validate(settings)
+        validate_led(settings.led, self.led_limits)
         with self._lock:
             nm = self._node_map()
             writes = []
@@ -337,6 +390,8 @@ class HeliCamC4:
             "reference_input": value("LockInReferenceSourceSignal") if settings.external else None,
             "expected_deviation_percent": value("LockInExpectedFrequencyDeviation"),
             "temperatures_c": self._temperatures(nm),
+            "led_modulation_mode": self.led_state.get("modulation_mode"),
+            "led_residual_amplitude_percent": self.led_state.get("residual_amplitude_percent"),
         }
         rb["recording_trigger"], rb["recording_trigger_kind"] = \
             self._read_recording_trigger(nm, settings.recording_trigger)
@@ -403,16 +458,112 @@ class HeliCamC4:
     # LED test module (commissioning)
     # ---------------------------------------------------------------
 
+    @staticmethod
+    def _read_led_limits(nm):
+        """{LedSettings field: NodeLimits} of the LED generator nodes."""
+        limits = {}
+        for field_name, node_name in LED_NODES.items():
+            try:
+                limits[field_name] = read_node_limits(getattr(nm, node_name))
+            except Exception as error:
+                LOGGER.debug("Range of %s not readable: %r", node_name, error)
+        if limits:
+            LOGGER.debug("LED generator ranges: %s", limits)
+        return limits
+
+    @staticmethod
+    def _read_modulation_mode(nm):
+        try:
+            return str(getattr(nm, MODULATION_MODE_NODE).value)
+        except Exception as error:
+            LOGGER.debug("%s not readable: %r", MODULATION_MODE_NODE, error)
+            return None
+
+    def led_modulation_mode(self):
+        """SignalGeneratorModulationMode as the camera reports it (None if
+        unreadable)."""
+        with self._lock:
+            return self._read_modulation_mode(self._node_map())
+
+    @staticmethod
+    def _switch_modulation_off(nm):
+        """ModulationMode Off; None, or why it was not possible."""
+        try:
+            node = getattr(nm, MODULATION_MODE_NODE)
+        except Exception as error:
+            return f"{MODULATION_MODE_NODE} not available ({error!r})"
+        if not node_writable(node):
+            return f"{MODULATION_MODE_NODE} not writable"
+        try:
+            node.value = "Off"
+        except Exception as error:
+            return f"writing {MODULATION_MODE_NODE} = Off failed ({error!r})"
+        return None
+
+    @staticmethod
+    def _switch_modulation_on(nm):
+        """ModulationMode On. A missing or read-only mode node is logged, not
+        an error: the camera then modulates or not as it does by itself."""
+        try:
+            node = getattr(nm, MODULATION_MODE_NODE)
+        except Exception as error:
+            LOGGER.debug("%s not available: %r", MODULATION_MODE_NODE, error)
+            return
+        if not node_writable(node):
+            LOGGER.debug("%s not writable; left as it is", MODULATION_MODE_NODE)
+            return
+        node.value = "On"
+
+    def _amplitude_minimum(self, nm):
+        try:
+            return read_node_limits(nm.SignalGeneratorAmplitude).minimum
+        except Exception as error:
+            cached = self.led_limits.get("amplitude_percent")
+            if cached is not None:
+                return cached.minimum
+            raise LockInCameraError(
+                "The LED modulation could not be switched off and the amplitude "
+                f"minimum is unknown ({error!r})") from error
+
     def _apply_led(self, nm, led: LedSettings):
+        """Write the LED generator. With led.modulation False: offset and
+        frequency only, ModulationMode Off (the amplitude is not written; the
+        camera refuses anything below its minimum, 1 %). If ModulationMode
+        can't be switched off, the amplitude node's minimum is written with
+        the modulation On and the residual is recorded in led_state, with a
+        warning. Refuses (ValueError) values outside the node ranges read at
+        connect, before writing anything."""
         if not led.enabled:
             self._led_off(nm)
-            return
+            self.led_state = {"modulation_mode": self._read_modulation_mode(nm),
+                              "residual_amplitude_percent": None, "problem": None}
+            return dict(self.led_state)
+        validate_led(led, self.led_limits)
+        residual = problem = None
         nm.SignalGeneratorOffset.value = float(led.offset_percent)
-        nm.SignalGeneratorAmplitude.value = float(led.amplitude_percent)
+        if led.modulation:
+            nm.SignalGeneratorAmplitude.value = float(led.amplitude_percent)
         nm.LightControllerSelector.value = "LightController0"
-        nm.SignalGeneratorModulationMode.value = "On"
+        if led.modulation:
+            self._switch_modulation_on(nm)
+        else:
+            problem = self._switch_modulation_off(nm)
+            if problem:
+                residual = self._amplitude_minimum(nm)
+                nm.SignalGeneratorAmplitude.value = float(residual)
+                self._switch_modulation_on(nm)
         nm.SignalGeneratorFrequency.value = float(led.frequency_hz)
         nm.LightControllerSource.value = "SignalGenerator"
+        self.led_state = {"modulation_mode": self._read_modulation_mode(nm),
+                          "residual_amplitude_percent": residual, "problem": problem}
+        LOGGER.info("LED generator: %s, offset %g %%, %g Hz%s", led_state_text(self.led_state),
+                    led.offset_percent, led.frequency_hz,
+                    f", amplitude {led.amplitude_percent:g} %" if led.modulation else "")
+        if residual is not None:
+            LOGGER.warning("LED modulation could not be switched off (%s); the amplitude "
+                           "minimum %g %% is used, so a residual modulation remains",
+                           problem, residual)
+        return dict(self.led_state)
 
     @staticmethod
     def _led_off(nm):
@@ -430,8 +581,10 @@ class HeliCamC4:
         return ok
 
     def set_led(self, led: LedSettings):
+        """Write the LED generator (see _apply_led); returns led_state."""
+        validate_led(led, self.led_limits)
         with self._lock:
-            self._apply_led(self._node_map(), led)
+            return self._apply_led(self._node_map(), led)
 
     def led_off(self):
         with self._lock:

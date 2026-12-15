@@ -2,8 +2,9 @@
 
 GUI-free maths (framework/lockin_background.py) on synthetic signals, the
 saved files (framework/lockin_burst_saving.py), and the window on the
-simulated heliCam C4: the background is taken with the LED's modulation off
-but its DC level kept (the C4's pixel offset depends on the DC light) and
+simulated heliCam C4 (with the real camera's LED node limits: amplitude
+minimum 1 %): the background is taken with SignalGeneratorModulationMode
+Off, never amplitude 0, the LED's DC level kept (the C4's pixel offset depends on the DC light) and
 the LED settings restored, subtraction, stale detection, phase colour map,
 saving.
 """
@@ -16,11 +17,12 @@ import unittest
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 from PyQt6.QtCore import QCoreApplication, QEvent
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 _APP = QApplication.instance() or QApplication(sys.argv[:1])
 
@@ -30,7 +32,9 @@ from framework import pulse_streamer_use  # noqa: E402
 from gui import close_confirmation  # noqa: E402
 from gui.lockin_camera_window import PHASE_LEVELS, LockInCameraWindow  # noqa: E402
 from hardware.lockin_camera.burst import LockInBurst  # noqa: E402
-from hardware.lockin_camera.settings import LedSettings, LockInSettings  # noqa: E402
+from hardware.lockin_camera.settings import (  # noqa: E402
+    LedSettings, LockInCameraError, LockInSettings, NodeLimits,
+)
 from hardware.lockin_camera.sim_lockin_camera import SimLockInCamera  # noqa: E402
 from hardware.pulse_streamer.sim_pulse_streamer import SimPulseStreamer  # noqa: E402
 
@@ -108,7 +112,8 @@ class MathsTests(unittest.TestCase):
                           offset_percent=25.0)
         bg = bgmod.background_led(led)
         self.assertTrue(bg.enabled)
-        self.assertEqual(bg.amplitude_percent, 0.0)
+        self.assertFalse(bg.modulation)                 # ModulationMode Off ...
+        self.assertEqual(bg.amplitude_percent, 10.0)    # ... amplitude left alone
         self.assertEqual(bg.offset_percent, 25.0)
         self.assertEqual(bg.frequency_hz, 1027.0)
         self.assertEqual(bgmod.background_led(LedSettings(enabled=False)),
@@ -177,7 +182,7 @@ class SavingTests(unittest.TestCase):
         burst = _burst()
         settings = LockInSettings(led=LedSettings(enabled=True, frequency_hz=1030.0))
         background = bgmod.background_from(burst.i[::-1] // 2, burst.q[::-1] // 2,
-                                           settings.with_led(amplitude_percent=0.0),
+                                           settings.with_led(modulation=False),
                                            when=datetime(2026, 12, 15, 9, 0, 0))
         when = datetime(2026, 12, 15, 10, 11, 12)
         paths = saving.save_burst(self.directory, burst, settings, background=background,
@@ -207,8 +212,8 @@ class SavingTests(unittest.TestCase):
         self.assertEqual(meta["temperatures_c"], {"Mainboard": 41.0})
         self.assertEqual(meta["background"]["timestamp"], "2026-12-15T09:00:00.000")
         self.assertTrue(meta["background"]["settings"]["led"]["enabled"])
-        self.assertEqual(meta["background"]["settings"]["led"]["amplitude_percent"], 0.0)
-        self.assertIn("modulation off", meta["background"]["led"])
+        self.assertFalse(meta["background"]["settings"]["led"]["modulation"])
+        self.assertIn("ModulationMode Off", meta["background"]["led"])
         self.assertTrue(meta["background_used"])
         self.assertIsNotNone(meta["r_statistics"])
         self.assertFalse(meta["frames_saved"])
@@ -314,18 +319,27 @@ class WindowTests(unittest.TestCase):
         self.assertIsNotNone(w.background)
         used = self.configured[-1].led                         # the background burst's LED
         self.assertTrue(used.enabled)                          # DC level stays on
+        self.assertFalse(used.modulation)                      # ModulationMode Off
         self.assertEqual(used.offset_percent, 30.0)
-        self.assertEqual(used.amplitude_percent, 0.0)          # modulation off
         self.assertEqual(used.frequency_hz, before.frequency_hz)
+        writes = self.camera.led_writes
+        self.assertNotIn(("SignalGeneratorAmplitude", 0.0), writes)  # never amplitude 0
+        off = writes.index(("SignalGeneratorModulationMode", "Off"))
+        self.assertIn(("SignalGeneratorOffset", 30.0), writes[off - 1:off])
+        self.assertEqual(w.background.led_modulation_mode, "Off")    # read back
+        self.assertIsNone(w.background.residual_modulation_percent)
         self.assertEqual(self.set_leds[-1], before)            # previous settings restored
         self.assertEqual(self.camera.led, before)
+        self.assertEqual(self.camera.led_modulation_mode(), "On")    # previous mode back
+        self.assertIn(("SignalGeneratorModulationMode", "On"), writes[off:])
         self.assertEqual(w.background.settings["led"]["offset_percent"], 30.0)
-        self.assertEqual(w.background.settings["led"]["amplitude_percent"], 0.0)
+        self.assertFalse(w.background.settings["led"]["modulation"])
         self.assertIsNone(w.last_result)                       # not shown as a burst
         self.assertIn("Internal 1037 Hz, 10 periods/frame, sensitivity 0.05, AC, LED DC 30 %",
                       w.background_label.text())
-        self.assertIn("LED modulation off (DC kept), LED settings restored",
-                      w.status_label.text())
+        self.assertIn("LED ModulationMode Off (DC kept), LED settings restored "
+                      "(ModulationMode On)", w.status_label.text())
+        self.assertFalse(w.background_warning.isVisible())
         # The burst afterwards has the modulation again (simulator: ~55 counts).
         self._run(w.start_burst)
         self.assertEqual(self.configured[-1].led, before)
@@ -348,7 +362,66 @@ class WindowTests(unittest.TestCase):
         self.assertIsNotNone(w.last_error)
         self.assertIsNone(w.background)
         self.assertEqual(self.set_leds[-1], w.get_settings().led)
-        self.assertEqual(self.camera.led.amplitude_percent, 10.0)
+        self.assertEqual(self.camera.led_modulation_mode(), "On")    # restored after failure
+        self.assertEqual(self.camera.led_nodes["SignalGeneratorAmplitude"], 10.0)
+        self.assertNotIn(("SignalGeneratorAmplitude", 0.0), self.camera.led_writes)
+
+    def test_fallback_without_modulation_mode_warns_of_the_residual(self):
+        w = self.window
+        self.camera.modulation_mode_writable = False   # the node is read-only "On"
+        self.camera.led_nodes["SignalGeneratorModulationMode"] = "On"
+        self._led_on_at_reference()
+        self._run(w.take_background)
+        self.assertIsNone(w.last_error)
+        bg = w.background
+        self.assertEqual(bg.residual_modulation_percent, 1.0)     # the node minimum
+        self.assertIn(("SignalGeneratorAmplitude", 1.0), self.camera.led_writes)
+        self.assertNotIn(("SignalGeneratorAmplitude", 0.0), self.camera.led_writes)
+        self.assertTrue(w.background_warning.isVisible())
+        self.assertIn("residual LED modulation of 1 %", w.background_warning.text())
+        self.assertIn("residual 1 %", w.status_label.text())
+        self.assertEqual(self.camera.led_nodes["SignalGeneratorAmplitude"], 10.0)  # restored
+        self.assertEqual(bg.metadata()["residual_modulation_percent"], 1.0)
+        self.assertIn("residual modulation", bg.metadata()["led"])
+
+    def test_led_spin_boxes_clamped_to_the_camera_ranges(self):
+        w = self.window
+        self.assertEqual(w.led_amplitude_spin.minimum(), 1.0)
+        self.assertEqual(w.led_amplitude_spin.maximum(), 100.0)
+        w.led_amplitude_spin.setValue(0.0)
+        self.assertEqual(w.led_amplitude_spin.value(), 1.0)
+        self.assertEqual(w.led_offset_spin.minimum(), 0.0)
+        self.assertEqual(w.led_frequency_spin.maximum(), 135000.0)
+        self.assertIn("Camera range 1-100 %", w.led_amplitude_spin.toolTip())
+
+    def test_out_of_range_led_values_are_refused_not_sent(self):
+        w = self.window
+        # The camera's own node refuses, as the real C4 did at the rig.
+        with self.assertRaises(LockInCameraError) as caught:
+            self.camera._write("SignalGeneratorAmplitude", 0.0)
+        self.assertIn("must be greater than or equal 1.000000", str(caught.exception))
+        # Driver/simulator API: refused before any write.
+        writes = list(self.camera.led_writes)
+        with self.assertRaises(ValueError) as caught:
+            self.camera.set_led(LedSettings(enabled=True, amplitude_percent=0.0))
+        self.assertIn("LED amplitude 0 % is outside the camera's range 1-100 %",
+                      str(caught.exception))
+        with self.assertRaises(ValueError):
+            self.camera.configure(LockInSettings(led=LedSettings(enabled=True,
+                                                                 offset_percent=150.0)))
+        self.assertEqual(self.camera.led_writes, writes)
+        # Window: a value the camera's range no longer allows is refused with
+        # a message, and nothing is started.
+        self.camera.led_limits = dict(self.camera.led_limits,
+                                      amplitude_percent=NodeLimits(20.0, 100.0))
+        w.led_check.setChecked(True)
+        with patch.object(QMessageBox, "critical") as critical:
+            self.assertFalse(w.start_burst())
+            self.assertFalse(w.take_background())
+        self.assertEqual(critical.call_count, 2)
+        self.assertIn("outside the camera's range 20-100 %", critical.call_args[0][2])
+        self.assertFalse(w.burst_running())
+        self.assertEqual(self.camera.led_writes, writes)
 
     def test_subtraction_r_and_phase_in_the_window(self):
         w = self.window
