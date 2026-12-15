@@ -257,7 +257,8 @@ class WindowTests(unittest.TestCase):
         self.configured = []
         self.set_leds = []
         configure, set_led = self.camera.configure, self.camera.set_led
-        self.camera.configure = lambda s: (self.configured.append(s), configure(s))[1]
+        self.camera.configure = lambda s, **kw: (self.configured.append(s),
+                                                 configure(s, **kw))[1]
         self.camera.set_led = lambda led: (self.set_leds.append(led), set_led(led))[1]
         hardware = {"lockin_camera": self.camera, "pulse_streamer": self.pulse,
                     "channels": CHANNELS}

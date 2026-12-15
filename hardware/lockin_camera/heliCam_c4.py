@@ -273,9 +273,10 @@ class HeliCamC4:
     # configuration
     # ---------------------------------------------------------------
 
-    def configure(self, settings: LockInSettings) -> dict:
+    def configure(self, settings: LockInSettings, context=None) -> dict:
         """Write *settings* in a fixed order, wait settle_s, read back.
 
+        *context* (text) is appended to the INFO configure line.
         Returns the read-back dict (also kept as self.read_back). Refuses
         (ValueError) before writing anything if a setting is out of range
         or would exceed the frame rate."""
@@ -324,7 +325,7 @@ class HeliCamC4:
             if settings.settle_s > 0:
                 time.sleep(settings.settle_s)
             self.read_back = self._read_back(nm, settings)
-            LOGGER.info("%s", configured_text(settings, self.read_back))
+            LOGGER.info("%s", configured_text(settings, self.read_back, context))
             return dict(self.read_back)
 
     def _enable_part_chunks(self, put):
@@ -695,12 +696,15 @@ class HeliCamC4:
             LOGGER.debug("Lock-in camera closed")
 
 
-def configured_text(settings: LockInSettings, rb: dict) -> str:
-    """The INFO line logged on every configure (driver and simulator)."""
+def configured_text(settings: LockInSettings, rb: dict, context=None) -> str:
+    """The INFO line logged on every configure (driver and simulator).
+    *context*: what else the caller set up for this burst, appended (the
+    Lock-in Camera window passes the MW chop state)."""
     return (f"Lock-in camera: {settings.reference_source} reference "
             f"{settings.reference_frequency_hz:g} Hz, {settings.n_periods} periods/frame, "
             f"{settings.burst_frames} frames, sensitivity {settings.sensitivity:g}, "
-            f"{settings.coupling}; read back: {read_back_text(rb)}")
+            f"{settings.coupling}; read back: {read_back_text(rb)}"
+            + (f"; {context}" if context else ""))
 
 
 def read_back_text(rb: dict) -> str:

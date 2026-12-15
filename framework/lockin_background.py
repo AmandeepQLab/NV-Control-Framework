@@ -26,6 +26,13 @@ or off, and its Offset), since the offset depends on the DC light. The
 LED's modulation amplitude and frequency are not compared: removing the
 modulation is the point of the background. mismatch() lists what differs;
 the window then marks the background stale and does not subtract.
+
+With MW chop running (framework/mw_chop.py) the background is taken with
+the MW switch held off instead (reference and laser unchanged), and with the
+LED's modulation off too if the LED is on; `method` records which
+("MW chop off", "LED modulation off", both, or "no modulation source").
+The laser gate (held on by the MW chop) changes the DC light like the LED's
+offset, so mismatch() also compares it when the caller passes it.
 """
 
 from __future__ import annotations
@@ -90,10 +97,25 @@ def background_led(led):
     return replace(led, modulation=False) if led.enabled else led
 
 
-def mismatch(background_settings, settings):
+# How a background removed the modulation (LockInBackground.method).
+METHOD_MW_CHOP_OFF = "MW chop off"
+METHOD_LED_MODULATION_OFF = "LED modulation off"
+METHOD_BOTH = "MW chop off, LED modulation off"
+METHOD_NONE = "no modulation source (LED off, no MW chop)"
+
+
+def background_method(mw_chop_running, led_enabled):
+    if mw_chop_running:
+        return METHOD_BOTH if led_enabled else METHOD_MW_CHOP_OFF
+    return METHOD_LED_MODULATION_OFF if led_enabled else METHOD_NONE
+
+
+def mismatch(background_settings, settings, background_laser=None, laser=None):
     """Names of the compared lock-in settings that differ between a
     background's settings and *settings* (LockInSettings or their
-    to_dict()); [] when the background applies."""
+    to_dict()); [] when the background applies. With both *background_laser*
+    and *laser* given (laser gate held on by the MW chop, True/False), a
+    difference is listed as "laser (MW chop)"."""
     bg = _settings_dict(background_settings)
     now = _settings_dict(settings)
     fields = list(COMPARED_FIELDS)
@@ -102,6 +124,8 @@ def mismatch(background_settings, settings):
     differ = [name for key, name in fields if not _same(bg.get(key), now.get(key))]
     if not _same(led_dc_level(bg), led_dc_level(now)):
         differ.append("LED DC level")
+    if background_laser is not None and laser is not None and bool(background_laser) != bool(laser):
+        differ.append("laser (MW chop)")
     return differ
 
 
@@ -138,6 +162,15 @@ class LockInBackground:
     # switched off and the amplitude minimum was used instead (else None).
     led_modulation_mode: str | None = None
     residual_modulation_percent: float | None = None
+    # How the modulation was removed (METHOD_*), and the MW chop state
+    # during the background burst (framework/mw_chop.py record; enabled
+    # False without MW chop).
+    method: str = METHOD_LED_MODULATION_OFF
+    mw_chop: dict = field(default_factory=dict)
+
+    @property
+    def laser_on(self):
+        return bool(self.mw_chop.get("enabled") and self.mw_chop.get("laser_held_on"))
 
     @property
     def shape(self):
@@ -147,22 +180,31 @@ class LockInBackground:
         return self.timestamp.strftime("%Y-%m-%d %H:%M:%S")
 
     def label_text(self):
-        return f"Background: {self.timestamp_text()}, {settings_text(self.settings)}"
+        mw = ", MW chop off for it (laser on)" if self.mw_chop.get("enabled") else ""
+        return f"Background: {self.timestamp_text()}, {settings_text(self.settings)}{mw}"
 
     def metadata(self):
         """For a saved burst's JSON."""
+        led_on = bool((self.settings.get("led") or {}).get("enabled"))
+        if not led_on:
+            led_text = "LED off"
+        elif self.residual_modulation_percent is None:
+            led_text = ("modulation off (SignalGeneratorModulationMode Off) while the "
+                        "background was taken; DC level (offset) and frequency as in "
+                        "settings.led")
+        else:
+            led_text = ("ModulationMode could not be switched off: the amplitude minimum "
+                        f"{self.residual_modulation_percent:g} % was used, so the background "
+                        "contains that residual modulation")
         return {
+            "background": self.method,
+            "mw_chop": dict(self.mw_chop),
             "timestamp": self.timestamp.isoformat(timespec="milliseconds"),
             "settings": self.settings,
             "frames": int(self.frames),
             "shape": [int(v) for v in self.shape],
             "read_back": self.read_back,
-            "led": ("modulation off (SignalGeneratorModulationMode Off) while the "
-                    "background was taken; DC level (offset) and frequency as in "
-                    "settings.led" if self.residual_modulation_percent is None else
-                    "ModulationMode could not be switched off: the amplitude minimum "
-                    f"{self.residual_modulation_percent:g} % was used, so the background "
-                    "contains that residual modulation"),
+            "led": led_text,
             "led_modulation_mode": self.led_modulation_mode,
             "residual_modulation_percent": self.residual_modulation_percent,
         }
@@ -174,8 +216,13 @@ def time_means(i, q):
             np.asarray(q).mean(axis=0, dtype=np.float64))
 
 
-def background_from(i, q, settings, when=None, read_back=None):
-    """A LockInBackground from a burst's I and Q [frame, y, x]."""
+def background_from(i, q, settings, when=None, read_back=None, method=None, mw_chop=None):
+    """A LockInBackground from a burst's I and Q [frame, y, x]. *method*
+    defaults to "LED modulation off" with the LED on, else "no modulation
+    source"."""
+    if method is None:
+        led = _settings_dict(settings).get("led") or {}
+        method = background_method(False, bool(led.get("enabled")))
     mean_i, mean_q = time_means(i, q)
     read_back = dict(read_back or {})
     return LockInBackground(mean_i=mean_i, mean_q=mean_q, settings=_settings_dict(settings),
@@ -183,7 +230,8 @@ def background_from(i, q, settings, when=None, read_back=None):
                             read_back=read_back,
                             led_modulation_mode=read_back.get("led_modulation_mode"),
                             residual_modulation_percent=read_back.get(
-                                "led_residual_amplitude_percent"))
+                                "led_residual_amplitude_percent"),
+                            method=method, mw_chop=dict(mw_chop or {"enabled": False}))
 
 
 def subtract(mean_i, mean_q, background: LockInBackground):

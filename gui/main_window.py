@@ -597,6 +597,15 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
     # OPEN LOCK-IN CAMERA WINDOW
     # =====================================================
 
+    def _odmr_mw_power_dbm(self):
+        """The ODMR window's current MW power (dBm), or None if it was not
+        opened (the Lock-in Camera window's MW chop default)."""
+        window = self.odmr_window
+        try:
+            return window.panel.mw_power_spin.value() if window is not None else None
+        except RuntimeError:  # C++ object gone
+            return None
+
     def open_lockin_camera_window(self):
         """The heliCam C4 tool window: one instance, shown again if hidden.
         It refuses bursts and the Pulse Streamer reference while an
@@ -609,6 +618,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             experiment_running=lambda: (self._combined_experiment_state()[0]
                                         if self._running_experiments else None),
             data_directory=self.frame_directory,
+            mw_power_dbm=self._odmr_mw_power_dbm,
         )
         self.lockin_camera_window = window
         self.experiment_started.connect(window.on_experiment_started)

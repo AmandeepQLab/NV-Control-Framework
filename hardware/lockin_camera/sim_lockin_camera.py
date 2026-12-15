@@ -138,7 +138,7 @@ class SimLockInCamera:
         if not self._connected:
             raise LockInCameraError("Lock-in camera is not connected")
 
-    def configure(self, settings: LockInSettings) -> dict:
+    def configure(self, settings: LockInSettings, context=None) -> dict:
         validate(settings)
         validate_led(settings.led, self.led_limits)
         with self._lock:
@@ -169,7 +169,7 @@ class SimLockInCamera:
                 "led_residual_amplitude_percent":
                     self.led_state.get("residual_amplitude_percent"),
             }
-            LOGGER.info("%s", configured_text(settings, self.read_back))
+            LOGGER.info("%s", configured_text(settings, self.read_back, context))
             return dict(self.read_back)
 
     def read_temperatures(self):
