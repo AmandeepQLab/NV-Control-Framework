@@ -9,7 +9,10 @@ reference. With "MW chop" on, the reference also chops the microwave: the
 SG386 runs CW (RF on) and the MW switch channel (the ODMR's "MW") is a square
 wave with the same period, in phase or 180° shifted, with the laser gate held
 on as in CW ODMR (framework/mw_chop.py); stopping the reference switches RF
-off and returns every output to its idle level.
+off and returns every output to its idle level. The "Lock-in ODMR sweep"
+section steps the SG386 frequency under the running MW chop and shows the
+spectrum of S = dI cos θ + dQ sin θ (gui/lockin_odmr_sweep.py,
+framework/lockin_odmr.py).
 
 "Take background (modulation off)" takes one burst with the MW chop's MW
 switch held off (reference still running) if the MW chop runs, and with the
@@ -48,6 +51,7 @@ from framework import mw_chop as chop
 from framework import pulse_streamer_use
 from gui import style
 from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
+from gui.lockin_odmr_sweep import SWEEP_IMAGE_KIND, LockInOdmrSweep
 from gui.widgets import run_button
 from gui.widgets.collapsible_section import CollapsibleSection
 from gui.widgets.image_levels import ImageLevelsSection
@@ -416,6 +420,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         form.addRow(_tipped("Coupling:", self.coupling_combo), self.coupling_combo)
         column.addWidget(lockin_card)
 
+        # Lock-in ODMR sweep (below the Lock-in card with the MW chop)
+        self.sweep = LockInOdmrSweep(self)
+        column.addWidget(self.sweep.section)
+
         # External reference section
         self.external_section = CollapsibleSection(
             "External reference", settings_key="lockin/external")
@@ -602,7 +610,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.means_plot.setLabel("left", "frame mean (10-bit counts)")
         self.mean_i_curve = self.means_plot.plot([], [], pen="c", symbol="o", symbolSize=4, name="I")
         self.mean_q_curve = self.means_plot.plot([], [], pen="m", symbol="s", symbolSize=4, name="Q")
-        right_layout.addWidget(self.means_plot, 1)
+        plots = QSplitter()
+        plots.addWidget(self.means_plot)
+        plots.addWidget(self.sweep.plot_widget)
+        right_layout.addWidget(plots, 1)
 
         image_row = QHBoxLayout()
         self.image_combo = QComboBox()
@@ -843,6 +854,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.mw_chop = None
             self._set_loop_button(False)
             pulse_streamer_use.release(self.pulse, OWNER)
+        if self.sweep_running():
+            self.sweep.stop()
         self._update_controls()
 
     def on_experiment_finished(self):
@@ -852,9 +865,13 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
     def burst_running(self):
         return self._thread is not None
 
+    def sweep_running(self):
+        return self.sweep.running()
+
     def busy(self):
-        """True while a burst runs (MainWindow's close: not 'finishing')."""
-        return self.burst_running()
+        """True while a burst or a sweep runs (MainWindow's close: not
+        'finishing')."""
+        return self.burst_running() or self.sweep_running()
 
     def _blocked_reason(self):
         if self.camera is None:
@@ -885,9 +902,16 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.reference_loop_button.setToolTip(
                 "Not available: needs a Pulse Streamer and a \"lockInReference\" entry in "
                 "pulseGenerator.channelNames/channelValues (setupInfo.json).")
-        if self.mw_chop is not None and running:
-            # The background burst switches the chop's MW switch off and on.
+        sweeping = self.sweep_running()
+        if sweeping:
+            run_button.style_run_button(self.burst_button, run_button.BLOCKED,
+                                        "Test burst", "Not available while the lock-in "
+                                        "ODMR sweep runs.")
+        if (self.mw_chop is not None and running) or sweeping:
+            # The background burst switches the chop's MW switch off and on;
+            # the sweep needs the reference until it ends.
             self.reference_loop_button.setEnabled(False)
+        running = running or sweeping
         self.frequency_spin.setEnabled(not loop_on and not running)
         chop_reason = self._mw_chop_unavailable()
         chop_editable = not loop_on and not running
@@ -904,6 +928,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.status_label.setText(blocked)
         self._refresh_expected_beat()
         self._update_background_ui()
+        self.sweep.update_controls(blocked)
 
     # ------------------------------------------------------------------
     # reference loop
@@ -1004,6 +1029,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         someone else replaces it): follow it."""
         if self.reference_loop_button.isChecked() and not getattr(self.pulse, "loop", None):
             LOGGER.warning("The lock-in reference loop is no longer running")
+            if self.sweep_running():
+                LOGGER.warning("Stopping the lock-in ODMR sweep: its reference is gone")
+                self.sweep.stop()
             if self.mw_chop is not None:
                 LOGGER.warning("MW chop ended with it: switching the SG386 RF off")
                 self.mw_chop.abandon_rf_off()
@@ -1028,7 +1056,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
 
     def _start(self, background):
         what = "Background" if background else "Test burst"
-        if self.burst_running():
+        if self.burst_running() or self.sweep_running():
             return False
         blocked = self._blocked_reason()
         if blocked:
@@ -1081,11 +1109,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         return True
 
     def worker_thread(self):
-        return self._thread
+        return self._thread if self._thread is not None else self.sweep.thread
 
     def request_stop(self):
         """A burst can't be interrupted; it ends at the latest when the
-        fetch timeout expires (MainWindow's "Stop and Close" waits)."""
+        fetch timeout expires (MainWindow's "Stop and Close" waits). A sweep
+        stops after its current burst."""
+        if self.sweep_running():
+            self.sweep.stop()
         if self.burst_running():
             self.status_label.setText("Finishing the burst (it can't be interrupted)…")
 
@@ -1122,6 +1153,17 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.last_result = result
         self.last_saved_paths = None
         self._show_result(result)
+
+    def _on_sweep_thread_finished(self):
+        if not self.reference_loop_button.isChecked():
+            pulse_streamer_use.release(self.pulse, OWNER)
+        self._update_controls()
+        self.burst_ended.emit()
+        if self._close_after_burst:
+            from gui.close_confirmation import close_without_confirmation
+
+            self._close_after_burst = False
+            close_without_confirmation(self)
 
     def _on_thread_finished(self):
         thread = self._thread
@@ -1220,6 +1262,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             f"Phase images use the cyclic colour map \"{self.phase_colormap_name}\" "
             f"(-180..180°); this selector applies to the other images."
             if phase else self._colormap_tooltip)
+        if kind == SWEEP_IMAGE_KIND:
+            image = self.sweep.selected_image()
+            if image is None:
+                return
+            self.image_view.setColorMap(colormap_for(self.colormap_combo.currentText()))
+            self.image_view.setImage(image.T, autoLevels=False,
+                                     levels=self.levels_section.levels_for(image))
+            return
         if not self.last_result:
             return
         result = self.last_result
@@ -1398,6 +1448,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
 
     def close_confirmation(self):
         facts = []
+        if self.sweep_running():
+            data = self.sweep.data
+            facts.append(
+                f"A lock-in ODMR sweep is running ({int(data.measured().sum())} of "
+                f"{data.n_points * data.sweeps} points): it stops after the current burst, "
+                "then the window closes"
+                + (" and the measured points are saved." if self.sweep.save_check.isChecked()
+                   else "; \"Save data\" is off, so nothing is saved."))
         if self.burst_running():
             facts.append("A test burst is running; the window closes when it ends "
                          f"(at most the fetch timeout, {self.timeout_spin.value():g} s).")
@@ -1414,10 +1472,19 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         elif self.last_saved_paths:
             facts.append(f"The last burst was saved to {self.last_saved_paths[0]}.")
 
+        if self.sweep_running():
+            return CloseConfirmation("Lock-in ODMR sweep running",
+                                     "Stop the sweep and close the Lock-in Camera window?",
+                                     facts, confirm_text="Stop and Close")
         return CloseConfirmation("Close Lock-in Camera", "Close the Lock-in Camera window?",
                                  facts)
 
     def confirmed_close_event(self, event):
+        if self.sweep_running():
+            self.sweep.stop()
+            self._close_after_burst = True
+            event.ignore()
+            return
         if self.burst_running():
             self._close_after_burst = True
             event.ignore()

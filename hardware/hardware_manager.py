@@ -395,6 +395,7 @@ class HardwareManager:
                     pulse_streamer=self.hardware.get("pulse_streamer"),
                     channel_map=self.hardware.get("channels"),
                     defaults=defaults,
+                    microwave=self.hardware.get("microwave"),
                 )
             else:
                 raise ValueError(f"Unknown lock-in camera type: {section.get('type')!r}")

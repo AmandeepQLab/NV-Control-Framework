@@ -23,6 +23,15 @@ Camera window, not the camera's physics):
   modulation_mode_writable=False the mode node is read-only "On", as for a
   camera without the node, so the driver's fallback can be tested.
   led_writes logs every LED node write.
+- The NV response to the MW chop (framework/mw_chop.py), if a microwave
+  source is injected: while the Pulse Streamer loop chops the "MW" channel
+  and the SG386 RF is on, the fluorescence drops by a Lorentzian at
+  SIM_NV_F0_HZ (FWHM SIM_NV_FWHM_HZ) during the MW-on half period, so the
+  time-mean I/Q move by -D(f) along SIM_NV_PHASE_DEG (+180 deg with the
+  chop at 180 deg). D peaks at SIM_NV_DEPTH_COUNTS at sensitivity 0.05 and
+  10 periods per frame (scaled like the LED), times a Gaussian spot
+  (SIM_NV_SPOT_FLOOR at the edges), so a ROI changes the result. Not a
+  physical model: enough to test the lock-in ODMR sweep and its fit.
 - The buffer layout of the real camera: a burst is built as 2 x N Mono16
   parts (raw = 4 x the 10-bit value), all I frames then all Q frames, each
   with its chunk metadata (channel, frame number), and assembled by the
@@ -65,6 +74,13 @@ DEFAULT_REFERENCE_CHANNEL = 4
 # Longest the simulator waits before reporting a missing reference, so
 # tests and --sim stay quick (the real camera waits the full timeout).
 SIM_TIMEOUT_WAIT_S = 0.2
+# NV response to the MW chop (see the module docstring).
+SIM_NV_F0_HZ = 2.8714e9
+SIM_NV_FWHM_HZ = 6e6
+SIM_NV_DEPTH_COUNTS = 30.0
+SIM_NV_PHASE_DEG = 30.0
+SIM_NV_SPOT_FLOOR = 0.3
+MW_CHANNEL_NAME = "MW"
 # The LED generator's node ranges (the real C4: SignalGeneratorAmplitude
 # minimum 1 %, measured at the rig as an OutOfRangeException for 0).
 SIM_LED_LIMITS = {
@@ -79,8 +95,10 @@ class SimLockInCamera:
 
     def __init__(self, pulse_streamer=None, channel_map=None, shape=SENSOR_SHAPE,
                  seed=1, defaults=None, noise_counts=2.0, fixed_pattern_counts=6.0,
-                 dead_pixels=3, serial_number="sim", modulation_mode_writable=True):
+                 dead_pixels=3, serial_number="sim", modulation_mode_writable=True,
+                 microwave=None):
         self.pulse_streamer = pulse_streamer
+        self.microwave = microwave
         self.channel_map = dict(channel_map or {})
         self.shape = tuple(shape)
         self.serial_number = serial_number
@@ -92,6 +110,11 @@ class SimLockInCamera:
                                 size=min(dead_pixels, self.shape[0] * self.shape[1]),
                                 replace=False)
         self.dead_pixels = np.unravel_index(flat, self.shape)
+        yy, xx = np.mgrid[0:self.shape[0], 0:self.shape[1]]
+        sigma = max(self.shape) / 4.0
+        spot = np.exp(-(((yy - self.shape[0] / 2) ** 2 + (xx - self.shape[1] / 2) ** 2)
+                        / (2 * sigma ** 2)))
+        self._nv_spot = SIM_NV_SPOT_FLOOR + (1 - SIM_NV_SPOT_FLOOR) * spot
         self._lock = threading.RLock()
         self._connected = False
         self.settings = None
@@ -267,6 +290,29 @@ class SimLockInCamera:
             return None
         return 1e9 / loop["period_ns"]
 
+    def _mw_chop_phase(self):
+        """0 / 180 (deg) while the loop chops the MW channel with RF on, else
+        None."""
+        pulse, microwave = self.pulse_streamer, self.microwave
+        loop = getattr(pulse, "loop", None) if pulse is not None else None
+        channel = self.channel_map.get(MW_CHANNEL_NAME)
+        if not loop or microwave is None or channel not in loop.get("channels", ()):
+            return None
+        try:
+            if not microwave.is_rf_on():
+                return None
+        except Exception:
+            return None
+        windows = loop.get("windows", {}).get(channel) or [(0, 0)]
+        return 0 if windows[0][0] == 0 else 180
+
+    def nv_depth_counts(self, frequency_hz, settings):
+        """D(f): the simulated drop of the time-mean signal (counts, spot
+        centre) at *frequency_hz*."""
+        scale = settings.sensitivity / 0.05 * settings.n_periods / 10.0
+        x = (frequency_hz - SIM_NV_F0_HZ) / (SIM_NV_FWHM_HZ / 2)
+        return SIM_NV_DEPTH_COUNTS * scale / (1 + x * x)
+
     def acquire_burst(self, timeout_s=None) -> LockInBurst:
         with self._lock:
             self._check()
@@ -297,6 +343,13 @@ class SimLockInCamera:
                 phase = 2 * np.pi * (f_ref - led_hz) * t
                 i += (amplitude * np.cos(phase))[:, None, None]
                 q += (amplitude * np.sin(phase))[:, None, None]
+            chop_phase = self._mw_chop_phase()
+            if chop_phase is not None:
+                depth = self.nv_depth_counts(float(self.microwave.get_frequency()), settings)
+                angle = np.radians(SIM_NV_PHASE_DEG + chop_phase)
+                image = (-depth * self._nv_spot).astype(np.float32)
+                i += (image * np.float32(np.cos(angle)))[None]
+                q += (image * np.float32(np.sin(angle)))[None]
             if self.noise_counts:
                 i += self._rng.normal(0.0, self.noise_counts, i.shape).astype(np.float32)
                 q += self._rng.normal(0.0, self.noise_counts, q.shape).astype(np.float32)
