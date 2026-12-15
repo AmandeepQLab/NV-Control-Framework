@@ -65,8 +65,8 @@ JSON_FIELDS = (
 PAGE_UNITS = {
     "I_mean": "10-bit counts (0-1023), time mean",
     "Q_mean": "10-bit counts (0-1023), time mean",
-    "I_bg": "10-bit counts, background time mean (LED off)",
-    "Q_bg": "10-bit counts, background time mean (LED off)",
+    "I_bg": "10-bit counts, background time mean (LED modulation off, DC kept)",
+    "Q_bg": "10-bit counts, background time mean (LED modulation off, DC kept)",
     "dI": "counts, I_mean - I_bg",
     "dQ": "counts, Q_mean - Q_bg",
     "R": "counts, sqrt(dI^2 + dQ^2)",
@@ -178,7 +178,8 @@ def save_burst(directory, burst, settings, background=None, background_note="",
         "frame_files": frame_files,
         "frame_files_dtype": "uint16 (10-bit values 0-1023), page n = frame n" if save_frames else None,
         "notes": ("I/Q pages are per-pixel time means of the burst; the background is the "
-                  "time mean of a burst with the LED test module off and the same lock-in "
+                  "time mean of a burst with the LED test module's modulation off (its DC "
+                  "level kept, as the pixel offset depends on it) and the same lock-in "
                   "settings. Read-back frequencies with an External reference are upper "
                   "limits, not measurements (see read_back's *_kind keys)."),
     }

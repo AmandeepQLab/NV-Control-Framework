@@ -1,9 +1,12 @@
 """Background subtraction for lock-in bursts (heliCam C4). GUI-free.
 
 A background is the per-pixel time mean of I and Q of one burst taken with
-the LED test module switched off. Subtracting it from a burst's time means
-removes the offset FS/2 = 512 and the per-pixel fixed pattern, leaving the
-demodulated signal:
+the LED test module's modulation off (amplitude 0) but its DC level
+(Offset) kept: the C4's pixel offset depends on the total DC light on each
+pixel (Heliotis user manual 3.6.1.2), so the background must see the same
+DC light as the bursts it is subtracted from. Subtracting it from a
+burst's time means removes the offset FS/2 = 512 and the per-pixel fixed
+pattern, leaving the demodulated signal:
 
     dI = mean_t(I) - I_bg,   dQ = mean_t(Q) - Q_bg,
     R  = sqrt(dI^2 + dQ^2)   (counts),
@@ -16,14 +19,17 @@ A background is only valid for bursts taken with the same lock-in settings
 (the fixed pattern and the signal scale depend on them): reference source,
 frequency, periods per frame, sensitivity and coupling, and with an
 External reference also the input and the expected deviation (which sets
-the exposure per quarter period). mismatch() lists what differs; the
-window then marks the background stale and does not subtract.
+the exposure per quarter period); and with the same LED DC level (LED on
+or off, and its Offset), since the offset depends on the DC light. The
+LED's modulation amplitude and frequency are not compared: removing the
+modulation is the point of the background. mismatch() lists what differs;
+the window then marks the background stale and does not subtract.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 
 import numpy as np
@@ -65,6 +71,21 @@ def _same(a, b):
     return a == b
 
 
+def led_dc_level(settings):
+    """The LED test module's DC level in % of its range (its Offset), or
+    None with the LED off. The modulation is not part of it."""
+    led = _settings_dict(settings).get("led") or {}
+    if not led.get("enabled"):
+        return None
+    return led.get("offset_percent")
+
+
+def background_led(led):
+    """The LED settings for a background burst: the same LED, DC level
+    (Offset) kept, modulation amplitude 0. An LED that is off stays off."""
+    return replace(led, amplitude_percent=0.0) if led.enabled else led
+
+
 def mismatch(background_settings, settings):
     """Names of the compared lock-in settings that differ between a
     background's settings and *settings* (LockInSettings or their
@@ -74,7 +95,10 @@ def mismatch(background_settings, settings):
     fields = list(COMPARED_FIELDS)
     if bg.get("reference_source") == "External" or now.get("reference_source") == "External":
         fields += list(COMPARED_EXTERNAL_FIELDS)
-    return [name for key, name in fields if not _same(bg.get(key), now.get(key))]
+    differ = [name for key, name in fields if not _same(bg.get(key), now.get(key))]
+    if not _same(led_dc_level(bg), led_dc_level(now)):
+        differ.append("LED DC level")
+    return differ
 
 
 def settings_text(settings):
@@ -88,13 +112,16 @@ def settings_text(settings):
     frequency = "?" if frequency is None else f"{frequency:.4f}".rstrip("0").rstrip(".")
     sensitivity = s.get("sensitivity")
     sensitivity = "?" if sensitivity is None else f"{sensitivity:g}"
+    dc = led_dc_level(s)
+    led = "LED off" if dc is None else f"LED DC {dc:g} %"
     return (f"{source} {frequency} Hz, {s.get('n_periods', '?')} periods/frame, "
-            f"sensitivity {sensitivity}, {s.get('coupling', '?')}")
+            f"sensitivity {sensitivity}, {s.get('coupling', '?')}, {led}")
 
 
 @dataclass(frozen=True)
 class LockInBackground:
-    """Per-pixel time means of a burst taken with the LED off."""
+    """Per-pixel time means of a burst taken with the LED modulation off
+    (DC level kept)."""
 
     mean_i: np.ndarray            # float64 [y, x]
     mean_q: np.ndarray            # float64 [y, x]
@@ -121,7 +148,8 @@ class LockInBackground:
             "frames": int(self.frames),
             "shape": [int(v) for v in self.shape],
             "read_back": self.read_back,
-            "led": "off while the background was taken",
+            "led": ("modulation off (amplitude 0) while the background was taken; "
+                    "DC level (offset) as in settings.led"),
         }
 
 

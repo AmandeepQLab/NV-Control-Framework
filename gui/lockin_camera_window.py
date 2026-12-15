@@ -7,8 +7,9 @@ read-back values. "Run reference on ch4" loops an exact-period square wave
 on the Pulse Streamer's lock-in reference channel for an External
 reference.
 
-"Take background" takes one burst with the LED test module off (restored
-afterwards) and keeps its per-pixel time means; bursts taken with the same
+"Take background (modulation off)" takes one burst with the LED test
+module's modulation off but its DC level kept (the C4's pixel offset
+depends on the DC light; LED settings restored afterwards) and keeps its per-pixel time means; bursts taken with the same
 lock-in settings then also show I/Q minus the background, R and phase
 (framework/lockin_background.py). "Save burst" writes the last burst to
 data/ (framework/lockin_burst_saving.py). Nothing is saved otherwise; the
@@ -109,9 +110,11 @@ def _tipped(text, field):
 class BurstWorker(QObject):
     """configure() + acquire_burst() + analysis, off the GUI thread.
 
-    background=True: the burst is taken with the LED test module off, the
-    LED is switched back on afterwards if *settings* had it on (also when
-    the burst fails), and the result is a background (per-pixel time
+    background=True: the burst is taken with the LED test module's
+    modulation off (amplitude 0) and its DC level (offset) kept, since the
+    C4's pixel offset depends on the DC light (Heliotis manual 3.6.1.2);
+    the LED's previous settings are restored afterwards if it was on (also
+    when the burst fails), and the result is a background (per-pixel time
     means) instead of a burst to show."""
 
     finished = pyqtSignal(object)
@@ -150,7 +153,7 @@ class BurstWorker(QObject):
 
     def _background(self):
         restore = self.settings.led
-        settings = self.settings.with_led(enabled=False)
+        settings = replace(self.settings, led=bgmod.background_led(restore))
         error = None
         try:
             read_back = self.camera.configure(settings)
@@ -161,12 +164,12 @@ class BurstWorker(QObject):
             try:
                 self.camera.set_led(restore)
             except Exception as led_error:
-                LOGGER.error("Switching the LED back on after the background failed: %r",
+                LOGGER.error("Restoring the LED settings after the background failed: %r",
                              led_error)
                 if error is None:
                     error = RuntimeError(
-                        f"Background taken, but the LED could not be switched back on: "
-                        f"{led_error}")
+                        f"Background taken, but the LED's modulation could not be "
+                        f"restored: {led_error}")
         if error is not None:
             raise error
         return {
@@ -198,7 +201,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self._close_after_burst = False
         self.last_result = None
         self.last_error = None
-        # Per-pixel time means of a burst with the LED off (Take background).
+        # Per-pixel time means of a burst with the LED modulation off (Take background).
         self.background = None
         self.data_directory = Path(data_directory or _DEFAULT_DATA_DIRECTORY)
         self.last_saved_paths = None
@@ -235,13 +238,16 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "Ready.", "What the window is doing, and the outcome of the last burst.")
         left_layout.addWidget(self.status_label)
         background_row = QHBoxLayout()
-        self.take_background_button = QPushButton("Take background")
+        self.take_background_button = QPushButton("Take background (modulation off)")
         self.take_background_button.setToolTip(
-            "Take one burst with the settings below but the LED test module switched off "
-            "for it (switched back on afterwards if it was on), and keep the per-pixel "
-            "time means of I and Q as the background. Bursts taken with the same lock-in "
-            "settings (reference, frequency, periods/frame, sensitivity, coupling) then "
-            "also show I/Q minus the background, R and phase. Kept until cleared (also "
+            "Take one burst with the settings below but the LED test module's modulation "
+            "off (amplitude 0): its DC level (Offset) stays on, because the C4's pixel "
+            "offset depends on the total DC light on each pixel (Heliotis manual "
+            "3.6.1.2). The LED's settings are restored afterwards. The per-pixel time "
+            "means of I and Q are kept as the background. Bursts taken with the same "
+            "lock-in settings (reference, frequency, periods/frame, sensitivity, "
+            "coupling) and the same LED DC level then also show I/Q minus the "
+            "background, R and phase. Kept until cleared (also "
             "while the window is closed, until the app exits); not saved by itself.")
         self.take_background_button.clicked.connect(self.take_background)
         background_row.addWidget(self.take_background_button)
@@ -255,14 +261,16 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.background_label.setWordWrap(True)
         self.background_label.setToolTip(
             "The background in use: when it was taken and with which lock-in settings "
-            "(the LED was off for it).")
+            "(LED modulation off for it, DC level as shown).")
         left_layout.addWidget(self.background_label)
         self.background_warning = style.warning_style(QLabel())
         self.background_warning.setWordWrap(True)
         self.background_warning.setToolTip(
             "A background applies only to bursts with the same reference, frequency, "
             "periods per frame, sensitivity and coupling (External: also input and "
-            "deviation). With other settings it is stale and not subtracted.")
+            "deviation) and the same LED DC level (on/off, offset; the pixel offset "
+            "depends on the DC light). With other settings it is stale and not "
+            "subtracted.")
         self.background_warning.hide()
         left_layout.addWidget(self.background_warning)
 
@@ -425,6 +433,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             widget.valueChanged.connect(self._update_background_ui)
         for combo in (self.coupling_combo, self.input_combo):
             combo.currentTextChanged.connect(self._update_background_ui)
+        # The LED's DC level is compared too (the pixel offset depends on it).
+        self.led_check.toggled.connect(self._update_background_ui)
+        self.led_offset_spin.valueChanged.connect(self._update_background_ui)
         style.fit_column_width(self.control_scroll_area, content)
         splitter.addWidget(left)
 
@@ -766,7 +777,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         return self._start(background=False)
 
     def take_background(self):
-        """Take a background: one burst with the LED off, kept as time means."""
+        """Take a background: one burst with the LED modulation off (DC level
+        kept), kept as time means."""
         return self._start(background=True)
 
     def _start(self, background):
@@ -796,7 +808,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         if background:
             self.status_label.setText(
                 f"Configuring and taking a background of {settings.burst_frames} frames "
-                f"with the LED test module off…{note}")
+                f"with the LED modulation off…{note}")
         else:
             self.status_label.setText(
                 f"Configuring and taking {settings.burst_frames} frames…{note}")
@@ -834,8 +846,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.background = result["background"]
             bg = self.background
             self.status_label.setText(
-                f"Background taken: {bg.frames} frames, LED off"
-                + (", LED switched back on." if result.get("led_restored") else "."))
+                f"Background taken: {bg.frames} frames"
+                + (", LED modulation off (DC kept), LED settings restored."
+                   if result.get("led_restored") else ", LED off."))
             LOGGER.info("Lock-in background taken (%s)", bgmod.settings_text(bg.settings))
             self._update_background_ui()
             self._show_image()

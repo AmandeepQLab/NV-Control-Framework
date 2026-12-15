@@ -2,8 +2,10 @@
 
 GUI-free maths (framework/lockin_background.py) on synthetic signals, the
 saved files (framework/lockin_burst_saving.py), and the window on the
-simulated heliCam C4: the background is taken with the LED off and the LED
-restored, subtraction, stale detection, phase colour map, saving.
+simulated heliCam C4: the background is taken with the LED's modulation off
+but its DC level kept (the C4's pixel offset depends on the DC light) and
+the LED settings restored, subtraction, stale detection, phase colour map,
+saving.
 """
 
 import json
@@ -101,6 +103,21 @@ class MathsTests(unittest.TestCase):
         self.assertIsNone(bgmod.r_statistics(np.array([np.nan])))
         self.assertIn("mean 50.00", bgmod.r_statistics_text(stats))
 
+    def test_background_led_keeps_the_dc_level_and_drops_the_modulation(self):
+        led = LedSettings(enabled=True, frequency_hz=1027.0, amplitude_percent=10.0,
+                          offset_percent=25.0)
+        bg = bgmod.background_led(led)
+        self.assertTrue(bg.enabled)
+        self.assertEqual(bg.amplitude_percent, 0.0)
+        self.assertEqual(bg.offset_percent, 25.0)
+        self.assertEqual(bg.frequency_hz, 1027.0)
+        self.assertEqual(bgmod.background_led(LedSettings(enabled=False)),
+                         LedSettings(enabled=False))
+        self.assertEqual(bgmod.led_dc_level(LockInSettings(led=led)), 25.0)
+        self.assertIsNone(bgmod.led_dc_level(LockInSettings()))
+        self.assertIn("LED DC 25 %", bgmod.settings_text(LockInSettings(led=bg)))
+        self.assertIn("LED off", bgmod.settings_text(LockInSettings()))
+
     def test_mismatch_lists_the_lock_in_settings_that_differ(self):
         base = LockInSettings()
         self.assertEqual(bgmod.mismatch(base.to_dict(), base), [])
@@ -110,10 +127,22 @@ class MathsTests(unittest.TestCase):
                              (dict(coupling="DC"), "coupling"),
                              (dict(reference_source="External"), "reference")):
             self.assertIn(name, bgmod.mismatch(base.to_dict(), replace(base, **change)), change)
-        # Not part of the comparison: LED, frames, timeout, settle, blank periods.
+        # Not part of the comparison: frames, timeout, settle, blank periods, and
+        # the LED's modulation (amplitude, frequency).
         same = replace(base, burst_frames=60, fetch_timeout_s=3.0, settle_s=0.0,
-                       blank_periods=2, led=LedSettings(enabled=True))
+                       blank_periods=2)
         self.assertEqual(bgmod.mismatch(base.to_dict(), same), [])
+        led = LedSettings(enabled=True, offset_percent=20.0, amplitude_percent=10.0,
+                          frequency_hz=1027.0)
+        lit = replace(base, led=led)
+        self.assertEqual(bgmod.mismatch(replace(base, led=bgmod.background_led(led)).to_dict(),
+                                        replace(lit, led=replace(led, frequency_hz=1037.0))), [])
+        # The LED's DC level is compared: on/off and offset (pixel offset
+        # depends on the DC light).
+        self.assertEqual(bgmod.mismatch(base.to_dict(), lit), ["LED DC level"])
+        self.assertEqual(bgmod.mismatch(lit.to_dict(),
+                                        replace(lit, led=replace(led, offset_percent=30.0))),
+                         ["LED DC level"])
         # Input and deviation count only with an External reference.
         self.assertEqual(bgmod.mismatch(base.to_dict(), replace(base, reference_input="FI3")), [])
         external = replace(base, reference_source="External")
@@ -148,7 +177,7 @@ class SavingTests(unittest.TestCase):
         burst = _burst()
         settings = LockInSettings(led=LedSettings(enabled=True, frequency_hz=1030.0))
         background = bgmod.background_from(burst.i[::-1] // 2, burst.q[::-1] // 2,
-                                           settings.with_led(enabled=False),
+                                           settings.with_led(amplitude_percent=0.0),
                                            when=datetime(2026, 12, 15, 9, 0, 0))
         when = datetime(2026, 12, 15, 10, 11, 12)
         paths = saving.save_burst(self.directory, burst, settings, background=background,
@@ -177,7 +206,9 @@ class SavingTests(unittest.TestCase):
         self.assertEqual(meta["read_back"]["reference_frequency_kind"], "exact")
         self.assertEqual(meta["temperatures_c"], {"Mainboard": 41.0})
         self.assertEqual(meta["background"]["timestamp"], "2026-12-15T09:00:00.000")
-        self.assertFalse(meta["background"]["settings"]["led"]["enabled"])
+        self.assertTrue(meta["background"]["settings"]["led"]["enabled"])
+        self.assertEqual(meta["background"]["settings"]["led"]["amplitude_percent"], 0.0)
+        self.assertIn("modulation off", meta["background"]["led"])
         self.assertTrue(meta["background_used"])
         self.assertIsNotNone(meta["r_statistics"])
         self.assertFalse(meta["frames_saved"])
@@ -255,6 +286,11 @@ class WindowTests(unittest.TestCase):
 
     def test_new_controls_have_tooltips(self):
         w = self.window
+        self.assertEqual(w.take_background_button.text(), "Take background (modulation off)")
+        tip = w.take_background_button.toolTip()
+        self.assertIn("modulation off", tip)
+        self.assertIn("DC level", tip)
+        self.assertIn("restored", tip)
         for widget in (w.take_background_button, w.clear_background_button,
                        w.save_burst_button, w.save_frames_check, w.background_label,
                        w.background_warning, w.result_labels["r"]):
@@ -268,21 +304,31 @@ class WindowTests(unittest.TestCase):
             tip = w.image_combo.itemData(w.image_combo.findText(kind), 3)  # ToolTipRole
             self.assertIn("Needs a valid background", tip)
 
-    def test_background_taken_with_led_off_and_led_restored(self):
+    def test_background_with_modulation_off_dc_kept_and_led_restored(self):
         w = self.window
         self._led_on_at_reference()
+        w.led_offset_spin.setValue(30.0)
+        before = w.get_settings().led
         self._run(w.take_background)
         self.assertIsNone(w.last_error)
         self.assertIsNotNone(w.background)
-        self.assertFalse(self.configured[-1].led.enabled)      # burst with the LED off
-        self.assertTrue(self.set_leds and self.set_leds[-1].enabled)
-        self.assertEqual(self.camera.led, w.get_settings().led)  # restored
-        self.assertFalse(w.background.settings["led"]["enabled"])
+        used = self.configured[-1].led                         # the background burst's LED
+        self.assertTrue(used.enabled)                          # DC level stays on
+        self.assertEqual(used.offset_percent, 30.0)
+        self.assertEqual(used.amplitude_percent, 0.0)          # modulation off
+        self.assertEqual(used.frequency_hz, before.frequency_hz)
+        self.assertEqual(self.set_leds[-1], before)            # previous settings restored
+        self.assertEqual(self.camera.led, before)
+        self.assertEqual(w.background.settings["led"]["offset_percent"], 30.0)
+        self.assertEqual(w.background.settings["led"]["amplitude_percent"], 0.0)
         self.assertIsNone(w.last_result)                       # not shown as a burst
-        self.assertIn("Background: ", w.background_label.text())
-        self.assertIn("Internal 1037 Hz, 10 periods/frame, sensitivity 0.05, AC",
+        self.assertIn("Internal 1037 Hz, 10 periods/frame, sensitivity 0.05, AC, LED DC 30 %",
                       w.background_label.text())
-        self.assertIn("LED switched back on", w.status_label.text())
+        self.assertIn("LED modulation off (DC kept), LED settings restored",
+                      w.status_label.text())
+        # The burst afterwards has the modulation again (simulator: ~55 counts).
+        self._run(w.start_burst)
+        self.assertEqual(self.configured[-1].led, before)
         # The background has no LED signal: time means at the fixed pattern.
         self.assertLess(abs(w.background.mean_i.mean() - 512), 5)
 
@@ -290,7 +336,9 @@ class WindowTests(unittest.TestCase):
         w = self.window
         self._run(w.take_background)
         self.assertEqual(self.set_leds, [])                    # nothing to restore
+        self.assertFalse(self.configured[-1].led.enabled)
         self.assertFalse(self.camera.led.enabled)
+        self.assertIn("LED off", w.background_label.text())
         # External without a reference: the burst fails, the LED comes back.
         w.clear_background()
         w.led_check.setChecked(True)
@@ -299,8 +347,8 @@ class WindowTests(unittest.TestCase):
         self._run(w.take_background)
         self.assertIsNotNone(w.last_error)
         self.assertIsNone(w.background)
-        self.assertTrue(self.set_leds[-1].enabled)
-        self.assertTrue(self.camera.led.enabled)
+        self.assertEqual(self.set_leds[-1], w.get_settings().led)
+        self.assertEqual(self.camera.led.amplitude_percent, 10.0)
 
     def test_subtraction_r_and_phase_in_the_window(self):
         w = self.window
@@ -349,9 +397,15 @@ class WindowTests(unittest.TestCase):
         self._run(w.start_burst)
         w.image_combo.setCurrentText(bgmod.AMPLITUDE_R)
         self.assertFalse(w.background_warning.isVisible())
-        # Not compared: LED and frame count.
-        w.led_check.setChecked(True)
+        # Not compared: frame count, LED modulation frequency and amplitude.
         w.frames_spin.setValue(30)
+        w.led_frequency_spin.setValue(900.0)
+        w.led_amplitude_spin.setValue(50.0)
+        self.assertFalse(w.background_warning.isVisible())
+        # Compared: the LED's DC level (on/off, offset).
+        w.led_check.setChecked(True)
+        self.assertIn("LED DC level", w.background_warning.text())
+        w.led_check.setChecked(False)
         self.assertFalse(w.background_warning.isVisible())
         w.sensitivity_spin.setValue(0.1)
         self.assertTrue(w.background_warning.isVisible())
