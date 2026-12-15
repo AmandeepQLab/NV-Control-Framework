@@ -289,3 +289,71 @@ def r_statistics_text(stats):
         return "— (no finite pixel)"
     parts = ", ".join(f"{p:g} % {v:.2f}" for p, v in stats["percentiles"].items())
     return f"mean {stats['mean']:.2f} counts; percentiles {parts}"
+
+
+# ---------------------------------------------------------------------------
+# Per-frame ROI series (the Lock-in Camera window's "ROI phase per frame")
+# ---------------------------------------------------------------------------
+
+ROI_FRAMES_DESCRIPTION = {
+    "frame_index": "frame number in the burst, 0-based",
+    "frame_time_s": "nominal frame start time, s: frame_index * frame_period_s",
+    "roi_dI": "counts: ROI mean of I(frame) - I_bg",
+    "roi_dQ": "counts: ROI mean of Q(frame) - Q_bg",
+    "phase_deg": "degrees, atan2(roi_dQ, roi_dI), wrapped to -180..180 (not unwrapped)",
+    "magnitude": "counts, sqrt(roi_dI^2 + roi_dQ^2): the magnitude of the ROI-mean "
+                 "vector, not the ROI mean of R",
+    "roi_px": "[x0, y0, x1, y1) image pixels, x = column",
+}
+
+
+def roi_frame_series(i, q, background: LockInBackground, roi, frame_period_s=None):
+    """Per frame, the ROI means of dI = I - I_bg and dQ = Q - Q_bg, and
+    from them phase atan2(dQ, dI) (degrees, -180..180) and magnitude.
+
+    *i*, *q*: [frame, y, x]; *roi*: (x0, y0, x1, y1) image pixels, x =
+    column, end exclusive (clipped to the image; ValueError if empty);
+    *frame_period_s*: nominal frame period for frame_time_s (None: no
+    times). Returns a dict of float64 arrays plus roi_px and
+    frame_period_s; ValueError on a shape mismatch with the background."""
+    i = np.asarray(i)
+    q = np.asarray(q)
+    if i.shape != q.shape or i.ndim != 3:
+        raise ValueError(f"I and Q must be [frame, y, x] of one shape, got {i.shape}, {q.shape}")
+    if i.shape[1:] != background.shape:
+        raise ValueError(f"Background shape {background.shape} does not match the "
+                         f"burst's {i.shape[1:]}")
+    height, width = background.shape
+    x0, y0, x1, y1 = (int(round(v)) for v in roi)
+    x0, x1 = max(0, min(x0, width)), max(0, min(x1, width))
+    y0, y1 = max(0, min(y0, height)), max(0, min(y1, height))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError(f"ROI {tuple(roi)} is empty inside the {height} x {width} image")
+    rows, cols = slice(y0, y1), slice(x0, x1)
+    roi_i = i[:, rows, cols].mean(axis=(1, 2), dtype=np.float64)
+    roi_q = q[:, rows, cols].mean(axis=(1, 2), dtype=np.float64)
+    d_i = roi_i - float(background.mean_i[rows, cols].mean())
+    d_q = roi_q - float(background.mean_q[rows, cols].mean())
+    index = np.arange(i.shape[0])
+    return {
+        "frame_index": index,
+        "frame_time_s": None if frame_period_s is None else index * float(frame_period_s),
+        "frame_period_s": None if frame_period_s is None else float(frame_period_s),
+        "roi_dI": d_i,
+        "roi_dQ": d_q,
+        "phase_deg": phase_degrees(d_i, d_q),
+        "magnitude": amplitude(d_i, d_q),
+        "roi_px": [x0, y0, x1, y1],
+    }
+
+
+def roi_frames_record(series, frame_time_source=None, background=None):
+    """*series* (roi_frame_series()) as plain JSON values, with units."""
+    record = {"available": True}
+    for key, value in series.items():
+        record[key] = value.tolist() if isinstance(value, np.ndarray) else value
+    record["frame_time_source"] = frame_time_source
+    if background is not None:
+        record["background_timestamp"] = background.timestamp.isoformat(timespec="milliseconds")
+    record["definitions"] = dict(ROI_FRAMES_DESCRIPTION)
+    return record

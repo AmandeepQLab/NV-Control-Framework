@@ -166,6 +166,7 @@ ALLOWED_FILES = frozenset(
         "test_lockin_background.py",
         "test_lockin_mw_chop.py",
         "test_lockin_odmr_sweep.py",
+        "test_lockin_roi_frames.py",
         "test_live_frame_saving.py",
         "test_image_display_levels.py",
         "test_pulse_streamer_loop.py",

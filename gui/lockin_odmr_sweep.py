@@ -150,6 +150,10 @@ class LockInOdmrSweep(QObject):
     """The sweep's controls, plot and run, owned by the Lock-in Camera
     window (*window*)."""
 
+    # The ROI rectangle was placed, moved, resized or removed (the window's
+    # per-frame ROI phase follows it).
+    roi_changed = pyqtSignal()
+
     def __init__(self, window):
         super().__init__(window)
         self.window = window
@@ -699,6 +703,10 @@ class LockInOdmrSweep(QObject):
             return (int(identity["height"]), int(identity["width"]))
         return (542, 512)
 
+    def roi_rect(self):
+        """The ROI (x0, y0, x1, y1) in image pixels, or None (whole frame)."""
+        return self._roi_rect()
+
     def _roi_rect(self):
         if self.roi_item is None:
             return None
@@ -740,6 +748,7 @@ class LockInOdmrSweep(QObject):
             self.refresh()
         else:
             self._show_roi_text()
+        self.roi_changed.emit()
 
     # ---- fit ---------------------------------------------------------------
 

@@ -97,6 +97,10 @@ NO_BACKGROUND_TEXT = "Background: none"
 # Image kinds shown as a phase (degrees): cyclic colour map, fixed -180..180.
 PHASE_KINDS = (analysis.IMAGE_KINDS[3], bgmod.PHASE_DIQ)
 PHASE_LEVELS = (-180.0, 180.0)
+# The per-frame plot's selector.
+FRAME_PLOT_MEANS = "Frame mean I/Q"
+FRAME_PLOT_ROI_PHASE = "ROI phase per frame"
+FRAME_PLOT_KINDS = (FRAME_PLOT_MEANS, FRAME_PLOT_ROI_PHASE)
 
 
 def cyclic_colormap():
@@ -610,8 +614,50 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.means_plot.setLabel("left", "frame mean (10-bit counts)")
         self.mean_i_curve = self.means_plot.plot([], [], pen="c", symbol="o", symbolSize=4, name="I")
         self.mean_q_curve = self.means_plot.plot([], [], pen="m", symbol="s", symbolSize=4, name="Q")
+        # Per-frame ROI phase, and its magnitude on a separate plot below
+        # (one y-axis per plot), sharing the frame axis.
+        self.roi_phase_plot = pg.PlotWidget()
+        self.roi_phase_plot.setToolTip(
+            "Per frame of the last burst: phase atan2(dQ, dI) of the ROI means of "
+            "dI = I - I_bg and dQ = Q - Q_bg, in degrees, wrapped to -180..180.")
+        self.roi_phase_plot.setLabel("left", "ROI phase (°)")
+        self.roi_phase_plot.setYRange(-180, 180, padding=0.05)
+        self.roi_phase_curve = self.roi_phase_plot.plot([], [], pen="y", symbol="o",
+                                                        symbolSize=4)
+        self.roi_magnitude_plot = pg.PlotWidget()
+        self.roi_magnitude_plot.setToolTip(
+            "Per frame of the last burst: magnitude sqrt(dI^2 + dQ^2) of the ROI-mean "
+            "vector (dI, dQ), in counts (not the ROI mean of R).")
+        self.roi_magnitude_plot.setLabel("left", "ROI magnitude (counts)")
+        self.roi_magnitude_plot.setLabel("bottom", "frame")
+        self.roi_magnitude_plot.setXLink(self.roi_phase_plot)
+        self.roi_magnitude_curve = self.roi_magnitude_plot.plot([], [], pen="g", symbol="o",
+                                                                symbolSize=4)
+        self.frame_plot_combo = QComboBox()
+        self.frame_plot_combo.addItems(FRAME_PLOT_KINDS)
+        self.frame_plot_combo.setToolTip(
+            f"Per-frame plot of the last burst. \"{FRAME_PLOT_MEANS}\": full-frame mean "
+            f"of I and Q. \"{FRAME_PLOT_ROI_PHASE}\": per frame, the ROI means of "
+            "dI = I - I_bg and dQ = Q - Q_bg give the phase atan2(dQ, dI) in degrees "
+            "(top) and the magnitude sqrt(dI^2 + dQ^2) in counts (below); needs a valid "
+            "background and the ROI rectangle of the Lock-in ODMR sweep. Use it to see "
+            "whether the lock-in phase drifts or jumps during a burst.")
+        self.frame_plot_combo.currentTextChanged.connect(self._show_frame_plot)
+        frame_panel = QWidget()
+        frame_layout = QVBoxLayout(frame_panel)
+        frame_layout.setContentsMargins(0, 0, 0, 0)
+        frame_row = QHBoxLayout()
+        frame_row.addWidget(_tipped("Frame plot:", self.frame_plot_combo))
+        frame_row.addWidget(self.frame_plot_combo, 1)
+        frame_layout.addLayout(frame_row)
+        frame_layout.addWidget(self.means_plot, 1)
+        frame_layout.addWidget(self.roi_phase_plot, 1)
+        frame_layout.addWidget(self.roi_magnitude_plot, 1)
+        self.roi_phase_plot.hide()
+        self.roi_magnitude_plot.hide()
+        self.sweep.roi_changed.connect(self._update_roi_frames)
         plots = QSplitter()
-        plots.addWidget(self.means_plot)
+        plots.addWidget(frame_panel)
         plots.addWidget(self.sweep.plot_widget)
         right_layout.addWidget(plots, 1)
 
@@ -1291,6 +1337,84 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             levels = self.levels_section.levels_for(image)
         self.image_view.setImage(image.T, autoLevels=False, levels=levels)
 
+    # ---- per-frame ROI phase ----------------------------------------------
+
+    def roi_frames_problem(self):
+        """Why the per-frame ROI phase can't be computed for the last burst,
+        or None."""
+        if not self.last_result:
+            return "No burst yet."
+        problem = self.burst_background_problem()
+        if problem:
+            return problem
+        if self.sweep.roi_rect() is None:
+            return ("No ROI: tick \"ROI rectangle\" (Lock-in ODMR sweep plot) and place it "
+                    "on the image.")
+        return None
+
+    def _frame_period(self, settings, read_back):
+        """(nominal frame period in s, how it was obtained)."""
+        if settings.external:
+            loop = getattr(self.pulse, "loop", None)
+            f_ref = loop["frequency_hz"] if loop else settings.reference_frequency_hz
+        else:
+            f_ref = read_back.get("reference_frequency_hz") or settings.reference_frequency_hz
+        return (frame_periods(settings) / float(f_ref),
+                f"nominal: (periods per frame) / f_ref, f_ref = {f_ref:.3f} Hz "
+                "(frames may be slightly longer; not measured)")
+
+    def _update_roi_frames(self, *_):
+        """Recompute the last burst's per-frame ROI series (stored in the
+        result as "roi_frames", None when not available) and the selector."""
+        if not hasattr(self, "frame_plot_combo"):  # during _build
+            return
+        problem = self.roi_frames_problem()
+        result = self.last_result
+        if result:
+            if problem is None:
+                roi = self.sweep.roi_rect()
+                key = (id(self.background), tuple(roi))
+                if result.get("_roi_frames_key") != key:
+                    period, source = self._frame_period(result["settings"], result["read_back"])
+                    burst = result["burst"]
+                    try:
+                        series = bgmod.roi_frame_series(burst.i, burst.q, self.background,
+                                                        roi, frame_period_s=period)
+                    except ValueError as error:
+                        problem = str(error)
+                    else:
+                        result["roi_frames"] = series
+                        result["roi_frames_time_source"] = source
+                        result["roi_frames_background"] = self.background
+                        result["_roi_frames_key"] = key
+            if problem is not None:
+                result["roi_frames"] = None
+                result["roi_frames_problem"] = problem
+                result.pop("_roi_frames_key", None)
+        index = self.frame_plot_combo.findText(FRAME_PLOT_ROI_PHASE)
+        self.frame_plot_combo.model().item(index).setEnabled(problem is None)
+        self.frame_plot_combo.setItemData(
+            index,
+            f"Not available: {problem}" if problem else
+            "Per-frame phase atan2(dQ, dI) and magnitude of the ROI means of dI, dQ.",
+            Qt.ItemDataRole.ToolTipRole)
+        if problem and self.frame_plot_combo.currentText() == FRAME_PLOT_ROI_PHASE:
+            self.frame_plot_combo.setCurrentText(FRAME_PLOT_MEANS)
+        self._show_frame_plot()
+
+    def _show_frame_plot(self, *_):
+        roi_view = self.frame_plot_combo.currentText() == FRAME_PLOT_ROI_PHASE
+        self.means_plot.setVisible(not roi_view)
+        self.roi_phase_plot.setVisible(roi_view)
+        self.roi_magnitude_plot.setVisible(roi_view)
+        series = (self.last_result or {}).get("roi_frames")
+        if series is None:
+            self.roi_phase_curve.setData([], [])
+            self.roi_magnitude_curve.setData([], [])
+            return
+        self.roi_phase_curve.setData(series["frame_index"], series["phase_deg"])
+        self.roi_magnitude_curve.setData(series["frame_index"], series["magnitude"])
+
     def _on_colormap_changed(self, name):
         if self.image_combo.currentText() not in PHASE_KINDS:
             self.image_view.setColorMap(colormap_for(name))
@@ -1395,6 +1519,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.last_r_statistics = None
             self.result_labels["r"].setText(
                 "—" if not self.last_result else f"— ({problem})")
+        self._update_roi_frames()
         running = self.burst_running()
         self.clear_background_button.setEnabled(bg is not None and not running)
         self.save_burst_button.setEnabled(bool(self.last_result) and not running)
@@ -1425,6 +1550,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             },
             "phase_colormap": self.phase_colormap_name,
             "mw_chop": result.get("mw_chop") or chop.off_record(),
+            "roi_frames": self._roi_frames_record(result),
         }
         try:
             paths = lockin_burst_saving.save_burst(
@@ -1445,6 +1571,15 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
     # ------------------------------------------------------------------
     # closing
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _roi_frames_record(result):
+        series = result.get("roi_frames")
+        if series is None:
+            return {"available": False,
+                    "reason": result.get("roi_frames_problem") or "not computed"}
+        return bgmod.roi_frames_record(series, result.get("roi_frames_time_source"),
+                                       result.get("roi_frames_background"))
 
     def close_confirmation(self):
         facts = []
