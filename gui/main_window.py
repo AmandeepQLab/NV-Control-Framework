@@ -608,6 +608,7 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
             self.hardware,
             experiment_running=lambda: (self._combined_experiment_state()[0]
                                         if self._running_experiments else None),
+            data_directory=self.frame_directory,
         )
         self.lockin_camera_window = window
         self.experiment_started.connect(window.on_experiment_started)

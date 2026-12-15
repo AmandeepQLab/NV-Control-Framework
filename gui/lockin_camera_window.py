@@ -5,7 +5,14 @@ the frame-mean I and Q, an image (I, Q, amplitude, phase, beat RMS), the
 beat frequency (for the LED test module), saturation / bad pixels and the
 read-back values. "Run reference on ch4" loops an exact-period square wave
 on the Pulse Streamer's lock-in reference channel for an External
-reference. Commissioning tool only: nothing is saved.
+reference.
+
+"Take background" takes one burst with the LED test module off (restored
+afterwards) and keeps its per-pixel time means; bursts taken with the same
+lock-in settings then also show I/Q minus the background, R and phase
+(framework/lockin_background.py). "Save burst" writes the last burst to
+data/ (framework/lockin_burst_saving.py). Nothing is saved otherwise; the
+background lives as long as the window.
 
 Pulse Streamer sharing: while an experiment that streams sequences (ODMR,
 Zero Field) runs, this window refuses bursts and the reference loop; while
@@ -15,18 +22,22 @@ framework/pulse_streamer_use.py and the experiment windows refuse to start.
 
 from __future__ import annotations
 
+import colorsys
 import logging
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg  # type: ignore
-from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
     QPushButton, QSplitter, QVBoxLayout, QWidget,
 )
 
 from framework import lockin_analysis as analysis
+from framework import lockin_background as bgmod
+from framework import lockin_burst_saving
 from framework import pulse_streamer_use
 from gui import style
 from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
@@ -57,7 +68,8 @@ RECORDING_OFF = "Off (start at once)"
 
 BURST_TOOLTIP = {
     run_button.IDLE: "Configure the lock-in camera with the settings below and take one "
-                     "burst of frames. Nothing is saved; the result is shown on the right.",
+                     "burst of frames. The result is shown on the right; it is saved only "
+                     "with \"Save burst\".",
     run_button.RUNNING: "A burst is being taken. It can't be interrupted; it ends when the "
                         "data arrive or the fetch timeout expires.",
     run_button.BLOCKED: "Not available now (an experiment is using the Pulse Streamer, or "
@@ -68,6 +80,25 @@ BURST_TOOLTIP = {
 # Key of this window's display preferences (colormap, levels) in the UI-state store.
 LOCKIN_VIEW_KEY = "lockin"
 
+_DEFAULT_DATA_DIRECTORY = Path(__file__).resolve().parents[1] / "data"
+NO_BACKGROUND_TEXT = "Background: none"
+# Image kinds shown as a phase (degrees): cyclic colour map, fixed -180..180.
+PHASE_KINDS = (analysis.IMAGE_KINDS[3], bgmod.PHASE_DIQ)
+PHASE_LEVELS = (-180.0, 180.0)
+
+
+def cyclic_colormap():
+    """(pyqtgraph ColorMap, name) for phase images: matplotlib's cyclic
+    "twilight" if available, else an HSV hue circle."""
+    try:
+        return pg.colormap.get("twilight", source="matplotlib"), "twilight"
+    except Exception:  # matplotlib missing or without twilight
+        LOGGER.debug("No 'twilight' colour map; using HSV", exc_info=True)
+    positions = np.linspace(0.0, 1.0, 13)
+    colors = [tuple(int(round(255 * c)) for c in colorsys.hsv_to_rgb(h % 1.0, 1.0, 1.0))
+              for h in positions]
+    return pg.ColorMap(positions, colors), "hsv"
+
 
 def _tipped(text, field):
     label = QLabel(text)
@@ -76,34 +107,75 @@ def _tipped(text, field):
 
 
 class BurstWorker(QObject):
-    """configure() + acquire_burst() + analysis, off the GUI thread."""
+    """configure() + acquire_burst() + analysis, off the GUI thread.
+
+    background=True: the burst is taken with the LED test module off, the
+    LED is switched back on afterwards if *settings* had it on (also when
+    the burst fails), and the result is a background (per-pixel time
+    means) instead of a burst to show."""
 
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, camera, settings):
+    def __init__(self, camera, settings, background=False):
         super().__init__()
         self.camera = camera
         self.settings = settings
+        self.background = background
 
     def run(self):
         try:
-            read_back = self.camera.configure(self.settings)
-            burst = self.camera.acquire_burst(self.settings.fetch_timeout_s)
-            mean_i, mean_q = analysis.frame_means(burst.i, burst.q)
-            result = {
-                "burst": burst, "read_back": read_back,
-                "mean_i": mean_i, "mean_q": mean_q,
-                "stats_i": analysis.channel_statistics(burst.i),
-                "stats_q": analysis.channel_statistics(burst.q),
-                "beat": analysis.fit_beat(mean_i, mean_q),
-                "settings": self.settings,
-            }
+            result = self._background() if self.background else self._burst()
         except Exception as error:  # reported in the window, logged there
             LOGGER.debug("Test burst failed", exc_info=True)
             self.failed.emit(str(error) or repr(error))
             return
         self.finished.emit(result)
+
+    def _burst(self):
+        read_back = self.camera.configure(self.settings)
+        burst = self.camera.acquire_burst(self.settings.fetch_timeout_s)
+        mean_i, mean_q = analysis.frame_means(burst.i, burst.q)
+        image_i, image_q = bgmod.time_means(burst.i, burst.q)
+        return {
+            "kind": "burst",
+            "burst": burst, "read_back": read_back,
+            "mean_i": mean_i, "mean_q": mean_q,
+            "image_i": image_i, "image_q": image_q,
+            "stats_i": analysis.channel_statistics(burst.i),
+            "stats_q": analysis.channel_statistics(burst.q),
+            "beat": analysis.fit_beat(mean_i, mean_q),
+            "settings": self.settings,
+        }
+
+    def _background(self):
+        restore = self.settings.led
+        settings = self.settings.with_led(enabled=False)
+        error = None
+        try:
+            read_back = self.camera.configure(settings)
+            burst = self.camera.acquire_burst(settings.fetch_timeout_s)
+        except Exception as exc:
+            error = exc
+        if restore.enabled:
+            try:
+                self.camera.set_led(restore)
+            except Exception as led_error:
+                LOGGER.error("Switching the LED back on after the background failed: %r",
+                             led_error)
+                if error is None:
+                    error = RuntimeError(
+                        f"Background taken, but the LED could not be switched back on: "
+                        f"{led_error}")
+        if error is not None:
+            raise error
+        return {
+            "kind": "background",
+            "background": bgmod.background_from(burst.i, burst.q, settings,
+                                                read_back=read_back),
+            "led_restored": restore.enabled,
+            "settings": settings,
+        }
 
 
 class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
@@ -113,7 +185,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
     burst_started = pyqtSignal()
     burst_ended = pyqtSignal()
 
-    def __init__(self, hardware, experiment_running=None, parent=None):
+    def __init__(self, hardware, experiment_running=None, parent=None, data_directory=None):
         super().__init__(parent)
         self.setWindowTitle("Lock-in Camera")
         self.hardware = hardware or {}
@@ -126,6 +198,11 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self._close_after_burst = False
         self.last_result = None
         self.last_error = None
+        # Per-pixel time means of a burst with the LED off (Take background).
+        self.background = None
+        self.data_directory = Path(data_directory or _DEFAULT_DATA_DIRECTORY)
+        self.last_saved_paths = None
+        self._phase_colormap, self.phase_colormap_name = cyclic_colormap()
         defaults = getattr(self.camera, "defaults", None) or LockInSettings()
         self._build(defaults)
         self._loop_timer = QTimer(self)
@@ -157,6 +234,37 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.status_label = style.status_label(
             "Ready.", "What the window is doing, and the outcome of the last burst.")
         left_layout.addWidget(self.status_label)
+        background_row = QHBoxLayout()
+        self.take_background_button = QPushButton("Take background")
+        self.take_background_button.setToolTip(
+            "Take one burst with the settings below but the LED test module switched off "
+            "for it (switched back on afterwards if it was on), and keep the per-pixel "
+            "time means of I and Q as the background. Bursts taken with the same lock-in "
+            "settings (reference, frequency, periods/frame, sensitivity, coupling) then "
+            "also show I/Q minus the background, R and phase. Kept until cleared (also "
+            "while the window is closed, until the app exits); not saved by itself.")
+        self.take_background_button.clicked.connect(self.take_background)
+        background_row.addWidget(self.take_background_button)
+        self.clear_background_button = QPushButton("Clear background")
+        self.clear_background_button.setToolTip(
+            "Forget the background: no subtraction, R or phase until a new one is taken.")
+        self.clear_background_button.clicked.connect(self.clear_background)
+        background_row.addWidget(self.clear_background_button)
+        left_layout.addLayout(background_row)
+        self.background_label = style.muted(QLabel(NO_BACKGROUND_TEXT))
+        self.background_label.setWordWrap(True)
+        self.background_label.setToolTip(
+            "The background in use: when it was taken and with which lock-in settings "
+            "(the LED was off for it).")
+        left_layout.addWidget(self.background_label)
+        self.background_warning = style.warning_style(QLabel())
+        self.background_warning.setWordWrap(True)
+        self.background_warning.setToolTip(
+            "A background applies only to bursts with the same reference, frequency, "
+            "periods per frame, sensitivity and coupling (External: also input and "
+            "deviation). With other settings it is stale and not subtracted.")
+        self.background_warning.hide()
+        left_layout.addWidget(self.background_warning)
 
         content = QWidget()
         self.control_scroll_area, column = style.control_column(content)
@@ -312,6 +420,11 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         for widget in (self.frequency_spin, self.led_frequency_spin):
             widget.valueChanged.connect(self._refresh_expected_beat)
         self.reference_combo.currentTextChanged.connect(self._update_controls)
+        for widget in (self.frequency_spin, self.n_periods_spin, self.sensitivity_spin,
+                       self.deviation_spin):
+            widget.valueChanged.connect(self._update_background_ui)
+        for combo in (self.coupling_combo, self.input_combo):
+            combo.currentTextChanged.connect(self._update_background_ui)
         style.fit_column_width(self.control_scroll_area, content)
         splitter.addWidget(left)
 
@@ -335,12 +448,35 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                                               "longer; not measured."),
                 ("i", "I:", "Range, mean, saturated fraction (values at 0 or 1023) and "
                             "pixels stuck at a limit in every frame (likely defective)."),
-                ("q", "Q:", "As for I.")):
+                ("q", "Q:", "As for I."),
+                ("r", "R:", "With a valid background: mean and percentiles over the image "
+                            "of R = sqrt(dI² + dQ²), dI and dQ being the per-pixel time "
+                            "means minus the background (counts).")):
             label = QLabel("—")
             label.setWordWrap(True)
             label.setToolTip(tip)
             self.result_labels[key] = label
             result_form.addRow(_tipped(text, label), label)
+        save_row = QWidget()
+        save_layout = QHBoxLayout(save_row)
+        save_layout.setContentsMargins(0, 0, 0, 0)
+        self.save_burst_button = QPushButton("Save burst")
+        self.save_burst_button.setToolTip(
+            "Save the last burst to data/c4_burst_<date_time>.tif: a multi-page float32 "
+            "TIFF with I_mean, Q_mean and, with a valid background, I_bg, Q_bg, dI, dQ, R "
+            "and phase (degrees); plus a .json with the page names, all lock-in and LED "
+            "settings, the read-back, frame count, temperatures and the background's "
+            "time and settings.")
+        self.save_burst_button.clicked.connect(self.save_burst)
+        save_layout.addWidget(self.save_burst_button)
+        self.save_frames_check = QCheckBox("also save all frames")
+        self.save_frames_check.setToolTip(
+            "Also write every frame of I and of Q, as two multi-page 16-bit TIFFs "
+            "(..._I_frames.tif, ..._Q_frames.tif; 10-bit values, page n = frame n). "
+            "About 1.1 MB per frame.")
+        save_layout.addWidget(self.save_frames_check)
+        save_layout.addStretch(1)
+        result_form.addRow(save_row)
         right_layout.addWidget(result_card)
 
         readback_card, readback_form = style.card("Read back from the camera")
@@ -383,11 +519,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
 
         image_row = QHBoxLayout()
         self.image_combo = QComboBox()
-        self.image_combo.addItems(analysis.IMAGE_KINDS)
+        self.image_combo.addItems(analysis.IMAGE_KINDS + bgmod.BACKGROUND_KINDS)
         self.image_combo.setToolTip(
             "Image of the last burst. I / Q: time means. Amplitude / Phase: of the time "
             "means about the nominal offset 512 (the fixed pattern shows). Beat RMS: "
-            "the AC part with each pixel's time mean removed (the LED beat).")
+            "the AC part with each pixel's time mean removed (the LED beat). "
+            "I/Q - background, R and phase atan2(dQ, dI): the time means minus the "
+            "background (need a valid background). Phases use a cyclic colour map, "
+            "-180..180°.")
         self.image_combo.currentTextChanged.connect(self._show_image)
         image_row.addWidget(_tipped("Image:", self.image_combo))
         image_row.addWidget(self.image_combo, 1)
@@ -410,6 +549,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "pyqtgraph's normalization options for the image (display only).")
         right_layout.addWidget(self.image_view, 2)
         self.image_view.setColorMap(colormap_for(self.colormap_combo.currentText()))
+        self._colormap_tooltip = self.colormap_combo.toolTip()
         # Colour range of the image (display only; gui/widgets/image_levels.py).
         self.levels_section = ImageLevelsSection(
             LOCKIN_VIEW_KEY,
@@ -420,6 +560,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         splitter.addWidget(right)
         splitter.setStretchFactor(1, 1)
         self._refresh_expected_beat()
+        self._update_background_ui()
 
     def _loop_button_text(self):
         channel = "?" if self.reference_channel is None else self.reference_channel
@@ -541,9 +682,11 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 "Not available: needs a Pulse Streamer and a \"lockInReference\" entry in "
                 "pulseGenerator.channelNames/channelValues (setupInfo.json).")
         self.frequency_spin.setEnabled(not loop_on and not running)
+        self.take_background_button.setEnabled(blocked is None and not running)
         if blocked and not running:
             self.status_label.setText(blocked)
         self._refresh_expected_beat()
+        self._update_background_ui()
 
     # ------------------------------------------------------------------
     # reference loop
@@ -619,11 +762,20 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
     # ------------------------------------------------------------------
 
     def start_burst(self):
+        """Take a test burst (shown on the right)."""
+        return self._start(background=False)
+
+    def take_background(self):
+        """Take a background: one burst with the LED off, kept as time means."""
+        return self._start(background=True)
+
+    def _start(self, background):
+        what = "Background" if background else "Test burst"
         if self.burst_running():
             return False
         blocked = self._blocked_reason()
         if blocked:
-            QMessageBox.warning(self, "Test burst not started", blocked)
+            QMessageBox.warning(self, f"{what} not started", blocked)
             return False
         settings = self.get_settings()
         try:
@@ -634,16 +786,22 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         try:
             pulse_streamer_use.claim(self.pulse, OWNER)
         except pulse_streamer_use.PulseStreamerBusy as error:
-            QMessageBox.warning(self, "Test burst not started", str(error))
+            QMessageBox.warning(self, f"{what} not started", str(error))
             return False
         note = ""
         if settings.external and not getattr(self.pulse, "loop", None):
             note = (f" No reference is running from this window: the camera waits for a "
                     f"signal on {settings.reference_input} (timeout "
                     f"{settings.fetch_timeout_s:g} s).")
-        self.status_label.setText(f"Configuring and taking {settings.burst_frames} frames…{note}")
+        if background:
+            self.status_label.setText(
+                f"Configuring and taking a background of {settings.burst_frames} frames "
+                f"with the LED test module off…{note}")
+        else:
+            self.status_label.setText(
+                f"Configuring and taking {settings.burst_frames} frames…{note}")
         self._thread = QThread()
-        self._worker = BurstWorker(self.camera, settings)
+        self._worker = BurstWorker(self.camera, settings, background=background)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.finished.connect(self._on_burst_finished)
@@ -671,8 +829,19 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         LOGGER.warning("Lock-in test burst failed: %s", message)
 
     def _on_burst_finished(self, result):
-        self.last_result = result
         self.last_error = None
+        if result.get("kind") == "background":
+            self.background = result["background"]
+            bg = self.background
+            self.status_label.setText(
+                f"Background taken: {bg.frames} frames, LED off"
+                + (", LED switched back on." if result.get("led_restored") else "."))
+            LOGGER.info("Lock-in background taken (%s)", bgmod.settings_text(bg.settings))
+            self._update_background_ui()
+            self._show_image()
+            return
+        self.last_result = result
+        self.last_saved_paths = None
         self._show_result(result)
 
     def _on_thread_finished(self):
@@ -735,6 +904,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.result_labels["i"].setText(analysis.statistics_text("I", result["stats_i"]))
         self.result_labels["q"].setText(analysis.statistics_text("Q", result["stats_q"]))
         self._show_read_back(rb)
+        self._update_background_ui()
         self._show_image()
         saturated = (result["stats_i"].saturated_fraction_excluding_stuck
                      + result["stats_q"].saturated_fraction_excluding_stuck)
@@ -763,16 +933,173 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items()) or "not readable")
 
     def _show_image(self, *_):
+        kind = self.image_combo.currentText()
+        phase = kind in PHASE_KINDS
+        self.levels_section.set_controls_enabled(not phase)
+        self.colormap_combo.setEnabled(not phase)
+        self.colormap_combo.setToolTip(
+            f"Phase images use the cyclic colour map \"{self.phase_colormap_name}\" "
+            f"(-180..180°); this selector applies to the other images."
+            if phase else self._colormap_tooltip)
         if not self.last_result:
             return
-        burst = self.last_result["burst"]
-        image = analysis.display_image(self.image_combo.currentText(), burst.i, burst.q)
-        levels = self.levels_section.levels_for(image)
+        result = self.last_result
+        burst = result["burst"]
+        if kind in bgmod.BACKGROUND_KINDS:
+            background = self.background_for_burst()
+            if background is None:  # greyed out; shown only if selected before
+                return
+            image_i, image_q = self._burst_means(result)
+            image = bgmod.background_image(kind, image_i, image_q, background)
+        else:
+            image = analysis.display_image(kind, burst.i, burst.q)
+        if phase:
+            self.image_view.setColorMap(self._phase_colormap)
+            levels = PHASE_LEVELS
+            self.levels_section.set_fixed_levels(levels)
+        else:
+            self.image_view.setColorMap(colormap_for(self.colormap_combo.currentText()))
+            levels = self.levels_section.levels_for(image)
         self.image_view.setImage(image.T, autoLevels=False, levels=levels)
 
     def _on_colormap_changed(self, name):
-        self.image_view.setColorMap(colormap_for(name))
+        if self.image_combo.currentText() not in PHASE_KINDS:
+            self.image_view.setColorMap(colormap_for(name))
         save_view_colormap(LOCKIN_VIEW_KEY, name)
+
+    # ------------------------------------------------------------------
+    # background
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _burst_means(result):
+        if "image_i" not in result:
+            result["image_i"], result["image_q"] = bgmod.time_means(
+                result["burst"].i, result["burst"].q)
+        return result["image_i"], result["image_q"]
+
+    def background_problem(self, settings=None, shape=None, what="current settings"):
+        """Why the background can't be subtracted from a burst with
+        *settings* (and image *shape*), or None if it can."""
+        if self.background is None:
+            return "No background: take one with \"Take background\"."
+        differ = bgmod.mismatch(self.background.settings,
+                                self.get_settings() if settings is None else settings)
+        if differ:
+            verb = "differs" if len(differ) == 1 else "differ"
+            return (f"Background stale: {', '.join(differ)} {verb} from the {what}; "
+                    "not subtracted. Take a new background.")
+        if shape is not None and tuple(shape) != tuple(self.background.shape):
+            return (f"Background stale: its image is {self.background.shape}, the burst's "
+                    f"{tuple(shape)}; not subtracted.")
+        return None
+
+    def burst_background_problem(self):
+        """background_problem() for the last burst (None: subtractable)."""
+        if not self.last_result:
+            return self.background_problem() or "No burst yet."
+        result = self.last_result
+        return self.background_problem(result["settings"], result["burst"].i.shape[1:],
+                                       what="last burst's settings")
+
+    def background_for_burst(self):
+        """The background if it can be subtracted from the last burst."""
+        if self.last_result and self.burst_background_problem() is None:
+            return self.background
+        return None
+
+    def clear_background(self):
+        self.background = None
+        self.status_label.setText("Background cleared.")
+        self._update_background_ui()
+        self._show_image()
+
+    def _update_background_ui(self, *_):
+        """Background label, stale warning, the image kinds that need a
+        background, the R line and the save / clear buttons."""
+        if not hasattr(self, "save_burst_button"):  # during _build
+            return
+        bg = self.background
+        self.background_label.setText(bg.label_text() if bg else NO_BACKGROUND_TEXT)
+        warnings = []
+        if bg is not None:
+            current = self.background_problem()
+            if current:
+                warnings.append(f"⚠ {current}")
+            if self.last_result:
+                for_burst = self.burst_background_problem()
+                if for_burst and for_burst != current:
+                    warnings.append(f"⚠ Last burst: {for_burst}")
+        self.background_warning.setText("\n".join(warnings))
+        self.background_warning.setVisible(bool(warnings))
+        problem = self.burst_background_problem()
+        model = self.image_combo.model()
+        for kind in bgmod.BACKGROUND_KINDS:
+            index = self.image_combo.findText(kind)
+            item = model.item(index)
+            item.setEnabled(problem is None)
+            self.image_combo.setItemData(
+                index,
+                "Needs a valid background: " + problem if problem else
+                f"Time mean minus the background of {bg.timestamp_text()}.",
+                Qt.ItemDataRole.ToolTipRole)
+        if problem and self.image_combo.currentText() in bgmod.BACKGROUND_KINDS:
+            self.image_combo.setCurrentText(analysis.IMAGE_KINDS[0])
+        background = self.background_for_burst()
+        if background is not None:
+            image_i, image_q = self._burst_means(self.last_result)
+            d_i, d_q = bgmod.subtract(image_i, image_q, background)
+            self.last_r_statistics = bgmod.r_statistics(bgmod.amplitude(d_i, d_q))
+            self.result_labels["r"].setText(bgmod.r_statistics_text(self.last_r_statistics))
+        else:
+            self.last_r_statistics = None
+            self.result_labels["r"].setText(
+                "—" if not self.last_result else f"— ({problem})")
+        running = self.burst_running()
+        self.clear_background_button.setEnabled(bg is not None and not running)
+        self.save_burst_button.setEnabled(bool(self.last_result) and not running)
+
+    # ------------------------------------------------------------------
+    # saving
+    # ------------------------------------------------------------------
+
+    def save_burst(self):
+        """Write the last burst (and, with a valid background, I_bg, Q_bg,
+        dI, dQ, R, phase) to the data directory; the paths, or None."""
+        if not self.last_result:
+            self.status_label.setText("No burst to save yet.")
+            return None
+        result = self.last_result
+        background = self.background_for_burst()
+        note = "subtracted" if background is not None else self.burst_background_problem()
+        rate, rate_source = self.frame_rate_for(result["settings"], result["read_back"])
+        beat = result.get("beat")
+        extra = {
+            "frame_rate_used_hz": rate,
+            "frame_rate_source": rate_source,
+            "beat": None if beat is None else {
+                "cycles_per_frame": beat.cycles_per_frame,
+                "hz": beat.hz(rate),
+                "amplitude_counts": beat.amplitude,
+                "residual_rms": beat.residual_rms,
+            },
+            "phase_colormap": self.phase_colormap_name,
+        }
+        try:
+            paths = lockin_burst_saving.save_burst(
+                self.data_directory, result["burst"], result["settings"],
+                background=background, background_note=note,
+                save_frames=self.save_frames_check.isChecked(),
+                camera_identity=getattr(self.camera, "identity", None), extra=extra)
+        except Exception as error:
+            LOGGER.error("Saving the lock-in burst failed: %r", error)
+            self.status_label.setText(f"Burst not saved: {error}")
+            return None
+        self.last_saved_paths = paths
+        LOGGER.info("Lock-in burst saved to %s", paths[0])
+        self.status_label.setText(f"Burst saved: {paths[0]}"
+                                  + (f" (+ {len(paths) - 2} frame files)" if len(paths) > 2 else ""))
+        return paths
 
     # ------------------------------------------------------------------
     # closing
@@ -788,7 +1115,11 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                          "to their levels; magnet relays kept).")
         if self.led_check.isChecked():
             facts.append("The LED test generator is switched off.")
-        facts.append("Test bursts are display-only; nothing is saved.")
+        if self.last_result and not self.last_saved_paths:
+            facts.append("The last burst is not saved (\"Save burst\" writes it to data/).")
+        elif self.last_saved_paths:
+            facts.append(f"The last burst was saved to {self.last_saved_paths[0]}.")
+
         return CloseConfirmation("Close Lock-in Camera", "Close the Lock-in Camera window?",
                                  facts)
 
