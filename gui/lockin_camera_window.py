@@ -40,8 +40,8 @@ import numpy as np
 import pyqtgraph as pg  # type: ignore
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-    QPushButton, QSplitter, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
 from framework import lockin_analysis as analysis
@@ -53,7 +53,9 @@ from gui import style
 from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
 from gui.lockin_odmr_sweep import SWEEP_IMAGE_KIND, LockInOdmrSweep
 from gui.widgets import run_button
-from gui.widgets.collapsible_section import CollapsibleSection
+from gui.widgets.collapsible_section import (
+    CollapsibleSection, load_layout_state, save_layout_state,
+)
 from gui.widgets.image_levels import ImageLevelsSection
 from gui.display_settings import (
     colormap_for,
@@ -101,6 +103,15 @@ PHASE_LEVELS = (-180.0, 180.0)
 FRAME_PLOT_MEANS = "Frame mean I/Q"
 FRAME_PLOT_ROI_PHASE = "ROI phase per frame"
 FRAME_PLOT_KINDS = (FRAME_PLOT_MEANS, FRAME_PLOT_ROI_PHASE)
+# The plots / image splitter's state in the UI-state store (layout/<key>).
+DISPLAY_SPLITTER_KEY = "lockin/display_splitter"
+PLOT_MIN_HEIGHT = 200          # px: axis labels never overlap
+ROI_PLOT_MIN_HEIGHT = 150      # px each, the two "ROI phase per frame" panels
+IMAGE_MIN_HEIGHT = 200         # px
+SPLITTER_SAVE_DELAY_MS = 400
+PLACEHOLDER_LEVEL = 0.2        # the empty frame's grey (levels 0..1)
+NO_BURST_TEXT = "No burst yet"
+NO_READ_BACK_TEXT = "Nothing read back yet"
 
 
 def cyclic_colormap():
@@ -361,9 +372,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.control_scroll_area, column = style.control_column(content)
         left_layout.addWidget(self.control_scroll_area, 1)
 
-        # Lock-in card (essentials, open)
-        lockin_card, form = style.card("Lock-in")
-        self.lockin_card = lockin_card
+        # Lock-in section (folded at every launch, like every block here)
+        self.lockin_section = CollapsibleSection("Lock-in")
+        form = self.lockin_section.body_layout()
         self.reference_combo = QComboBox()
         self.reference_combo.addItems(REFERENCE_SOURCES)
         self.reference_combo.setCurrentText(d.reference_source)
@@ -422,7 +433,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "fluorescence; costs one period per frame). DC: no subtraction (the "
             "heliViewer LED starter setting).")
         form.addRow(_tipped("Coupling:", self.coupling_combo), self.coupling_combo)
-        column.addWidget(lockin_card)
+        self.lockin_section.set_summary_provider(self._lockin_summary)
+        column.addWidget(self.lockin_section)
 
         # Lock-in ODMR sweep (below the Lock-in card with the MW chop)
         self.sweep = LockInOdmrSweep(self)
@@ -430,7 +442,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
 
         # External reference section
         self.external_section = CollapsibleSection(
-            "External reference", settings_key="lockin/external")
+            "External reference")
         ext = self.external_section.body_layout()
         self.deviation_spin = style.int_spin(
             0, 100, d.expected_deviation_percent, " %",
@@ -465,7 +477,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "(commissioning). With the LED a little below the reference frequency, "
             "I and Q show a beat at f_ref - f_LED. Switched off when the window closes.")
         self.led_section = CollapsibleSection(
-            "LED test module", checkbox=self.led_check, settings_key="lockin/led")
+            "LED test module", checkbox=self.led_check)
         led = self.led_section.body_layout()
         self.led_frequency_spin = style.double_spin(
             1.0, REFERENCE_MAX_HZ, 3, d.reference_frequency_hz - 10.0, " Hz",
@@ -487,7 +499,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
 
         # Acquisition section
         self.acquisition_section = CollapsibleSection(
-            "Acquisition", settings_key="lockin/acquisition")
+            "Acquisition")
         acq = self.acquisition_section.body_layout()
         self.timeout_spin = style.double_spin(
             0.5, 600.0, 1, d.fetch_timeout_s, " s",
@@ -511,7 +523,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                     f"{self.settle_spin.value():g} s, {self.blank_spin.value()} blank")
         column.addWidget(self.acquisition_section)
         column.addStretch(1)
-        for section in (self.external_section, self.led_section, self.acquisition_section):
+        for section in (self.lockin_section, self.external_section, self.led_section,
+                        self.acquisition_section):
             section.refresh_summary()
         for widget in (self.frequency_spin, self.led_frequency_spin):
             widget.valueChanged.connect(self._refresh_expected_beat)
@@ -531,7 +544,11 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        result_card, result_form = style.card("Last burst")
+        self.result_section = CollapsibleSection(
+            "Last burst", summary_inline=True,
+            tooltip="Show or hide the details of the last burst. Folded, the header line "
+                    "shows frames, time, I/Q saturation and the mean R.")
+        result_form = self.result_section.body_layout()
         self.result_labels = {}
         for key, text, tip in (
                 ("burst", "Burst:", "Shape [frames, height, width] and the time from the "
@@ -576,9 +593,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         save_layout.addWidget(self.save_frames_check)
         save_layout.addStretch(1)
         result_form.addRow(save_row)
-        right_layout.addWidget(result_card)
+        self.result_section.set_summary(NO_BURST_TEXT)
+        right_layout.addWidget(self.result_section)
 
-        readback_card, readback_form = style.card("Read back from the camera")
+        self.readback_section = CollapsibleSection(
+            "Read back from the camera", summary_inline=True,
+            tooltip="Show or hide the values the camera reported at the last configure. "
+                    "Folded, the header line shows reference, frame rate and settings.")
+        readback_form = self.readback_section.body_layout()
         self.readback_labels = {}
         for key, text, tip in (
                 ("reference", "Reference:", "LockInActualReferenceFrequency. Internal: the "
@@ -605,7 +627,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.readback_labels[key] = label
             readback_form.addRow(_tipped(text, label), label)
         self.readback_labels["camera"].setText(self._camera_text())
-        right_layout.addWidget(readback_card)
+        self.readback_section.set_summary(NO_READ_BACK_TEXT)
+        right_layout.addWidget(self.readback_section)
 
         self.means_plot = pg.PlotWidget()
         self.means_plot.setToolTip("Full-frame mean of I and Q for each frame of the last burst.")
@@ -614,6 +637,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.means_plot.setLabel("left", "frame mean (10-bit counts)")
         self.mean_i_curve = self.means_plot.plot([], [], pen="c", symbol="o", symbolSize=4, name="I")
         self.mean_q_curve = self.means_plot.plot([], [], pen="m", symbol="s", symbolSize=4, name="Q")
+        self.means_plot.setMinimumHeight(PLOT_MIN_HEIGHT)
         # Per-frame ROI phase, and its magnitude on a separate plot below
         # (one y-axis per plot), sharing the frame axis.
         self.roi_phase_plot = pg.PlotWidget()
@@ -624,6 +648,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.roi_phase_plot.setYRange(-180, 180, padding=0.05)
         self.roi_phase_curve = self.roi_phase_plot.plot([], [], pen="y", symbol="o",
                                                         symbolSize=4)
+        self.roi_phase_plot.setMinimumHeight(ROI_PLOT_MIN_HEIGHT)
         self.roi_magnitude_plot = pg.PlotWidget()
         self.roi_magnitude_plot.setToolTip(
             "Per frame of the last burst: magnitude sqrt(dI^2 + dQ^2) of the ROI-mean "
@@ -633,6 +658,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.roi_magnitude_plot.setXLink(self.roi_phase_plot)
         self.roi_magnitude_curve = self.roi_magnitude_plot.plot([], [], pen="g", symbol="o",
                                                                 symbolSize=4)
+        self.roi_magnitude_plot.setMinimumHeight(ROI_PLOT_MIN_HEIGHT)
         self.frame_plot_combo = QComboBox()
         self.frame_plot_combo.addItems(FRAME_PLOT_KINDS)
         self.frame_plot_combo.setToolTip(
@@ -656,11 +682,19 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.roi_phase_plot.hide()
         self.roi_magnitude_plot.hide()
         self.sweep.roi_changed.connect(self._update_roi_frames)
+        self.sweep.plot.setMinimumHeight(PLOT_MIN_HEIGHT)
         plots = QSplitter()
+        plots.setChildrenCollapsible(False)
         plots.addWidget(frame_panel)
         plots.addWidget(self.sweep.plot_widget)
-        right_layout.addWidget(plots, 1)
+        plots.setStretchFactor(0, 1)
+        plots.setStretchFactor(1, 1)
+        plots.setSizes([500, 500])
+        self.plots_splitter = plots
 
+        image_panel = QWidget()
+        image_layout = QVBoxLayout(image_panel)
+        image_layout.setContentsMargins(0, 0, 0, 0)
         image_row = QHBoxLayout()
         self.image_combo = QComboBox()
         self.image_combo.addItems(analysis.IMAGE_KINDS + bgmod.BACKGROUND_KINDS)
@@ -683,28 +717,90 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.colormap_combo.currentTextChanged.connect(self._on_colormap_changed)
         image_row.addWidget(_tipped("Colormap:", self.colormap_combo))
         image_row.addWidget(self.colormap_combo, 1)
-        right_layout.addLayout(image_row)
+        image_layout.addLayout(image_row)
         self.image_view = pg.ImageView(name="LockInImage")
+        self.image_view.setMinimumHeight(IMAGE_MIN_HEIGHT)
         self.image_view.setToolTip("The selected image of the last burst (x right, y down).")
         # pyqtgraph's own buttons: tooltips per the GUI rules.
         self.image_view.ui.roiBtn.setToolTip(
             "Show a region of interest on the image and plot its mean (pyqtgraph).")
         self.image_view.ui.menuBtn.setToolTip(
             "pyqtgraph's normalization options for the image (display only).")
-        right_layout.addWidget(self.image_view, 2)
+        image_layout.addWidget(self.image_view, 1)
         self.image_view.setColorMap(colormap_for(self.colormap_combo.currentText()))
+        # An empty sensor-sized frame until data arrive, so the ROI rectangle
+        # has a place to sit (before the levels section watches the histogram).
+        self._show_placeholder_image()
         self._colormap_tooltip = self.colormap_combo.toolTip()
         # Colour range of the image (display only; gui/widgets/image_levels.py).
         self.levels_section = ImageLevelsSection(
             LOCKIN_VIEW_KEY,
             apply_levels=lambda low, high: self.image_view.setLevels(low, high),
             histogram=self.image_view.getHistogramWidget().item,
-            decimals=4)
-        right_layout.addWidget(self.levels_section)
-        splitter.addWidget(right)
+            decimals=4, remember_expanded=False)
+        image_layout.addWidget(self.levels_section)
+
+        # Plots above, image below; the boundary can be dragged (remembered).
+        self.display_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.display_splitter.setObjectName("lockinDisplaySplitter")
+        self.display_splitter.setChildrenCollapsible(False)
+        self.display_splitter.setToolTip(
+            "Drag the boundary between the plots and the image to share the height; "
+            "the position is remembered.")
+        self.display_splitter.addWidget(plots)
+        self.display_splitter.addWidget(image_panel)
+        self.display_splitter.setStretchFactor(0, 2)
+        self.display_splitter.setStretchFactor(1, 3)
+        self.display_splitter.setSizes([400, 600])
+        stored = load_layout_state(DISPLAY_SPLITTER_KEY)
+        if stored is not None:
+            try:
+                self.display_splitter.restoreState(stored)
+            except TypeError:
+                LOGGER.debug("Stored splitter state not usable: %r", stored)
+        self._splitter_save_timer = QTimer(self)
+        self._splitter_save_timer.setSingleShot(True)
+        self._splitter_save_timer.setInterval(SPLITTER_SAVE_DELAY_MS)
+        self._splitter_save_timer.timeout.connect(self.save_splitter_state)
+        self.display_splitter.splitterMoved.connect(
+            lambda *_: self._splitter_save_timer.start())
+        right_layout.addWidget(self.display_splitter, 1)
+        # Opened blocks never make the window taller than the screen: the
+        # right column scrolls instead.
+        self.right_scroll_area = QScrollArea()
+        self.right_scroll_area.setObjectName("lockinRightScrollArea")
+        self.right_scroll_area.setWidgetResizable(True)
+        self.right_scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.right_scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.right_scroll_area.setWidget(right)
+        splitter.addWidget(self.right_scroll_area)
         splitter.setStretchFactor(1, 1)
         self._refresh_expected_beat()
         self._update_background_ui()
+        self.sweep.restore_roi()
+
+    def save_splitter_state(self):
+        """Remember the plots / image boundary (UI-state store, layout only)."""
+        save_layout_state(DISPLAY_SPLITTER_KEY, self.display_splitter.saveState())
+
+    def _show_placeholder_image(self):
+        """An empty (zero) frame of the camera's size, shown until the first
+        image, so the ROI rectangle is drawn on a sensor-sized area."""
+        height, width = self.sweep._image_shape()
+        # Dark grey on the black view background, so the sensor's extent shows.
+        self.image_view.setImage(np.full((width, height), PLACEHOLDER_LEVEL, dtype=np.float32),
+                                 autoLevels=False, levels=(0.0, 1.0), autoRange=True)
+
+    def _lockin_summary(self):
+        text = (f"{self.reference_combo.currentText()} {self.frequency_spin.value():g} Hz, "
+                f"{self.n_periods_spin.value()} periods, {self.frames_spin.value()} frames, "
+                f"sensitivity {self.sensitivity_spin.value():g}, "
+                f"{self.coupling_combo.currentText()}")
+        if self.reference_loop_button.isChecked():
+            running = self.mw_chop is not None and self.mw_chop.active
+            text += "; reference + MW chop running" if running else "; reference running"
+        return text
 
     def _build_mw_chop(self, form):
         """The "MW chop" section under "Reference output" (folded)."""
@@ -718,8 +814,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "Use an External reference. Stopping the reference switches RF off and the "
             "MW switch LOW. Can't be changed while the reference runs.")
         self.mw_chop_section = CollapsibleSection(
-            "MW chop", checkbox=self.mw_chop_check, settings_key="lockin/mw_chop",
-            summary_inline=True)
+            "MW chop", checkbox=self.mw_chop_check, summary_inline=True)
         body = self.mw_chop_section.body_layout()
         self.mw_frequency_spin = style.double_spin(
             chop.MW_FREQUENCY_MIN_HZ / 1e9, chop.MW_FREQUENCY_MAX_HZ / 1e9, 6,
@@ -969,6 +1064,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         for widget in (self.mw_frequency_spin, self.mw_power_spin, self.mw_phase_combo):
             widget.setEnabled(chop_editable)
         self.mw_chop_section.refresh_summary()
+        self.lockin_section.refresh_summary()
         self.take_background_button.setEnabled(blocked is None and not running)
         if blocked and not running:
             self.status_label.setText(blocked)
@@ -1271,6 +1367,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.result_labels["i"].setText(analysis.statistics_text("I", result["stats_i"]))
         self.result_labels["q"].setText(analysis.statistics_text("Q", result["stats_q"]))
         self._show_read_back(rb)
+        self.sweep.update_roi_bounds()
         self._update_background_ui()
         self._show_image()
         saturated = (result["stats_i"].saturated_fraction_excluding_stuck
@@ -1298,6 +1395,28 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         temps = rb.get("temperatures_c") or {}
         self.readback_labels["temperature"].setText(
             ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items()) or "not readable")
+        kind = "upper limit" if limit else "exact"
+        self.readback_section.set_summary(
+            f"Reference {num(rb.get('reference_frequency_hz'), '{:.3f}')} Hz ({kind}), "
+            f"{num(rb.get('frame_rate_hz'), '{:.2f}')} /s, "
+            f"{num(rb.get('n_periods'), '{}')} periods, {num(rb.get('burst_frames'), '{}')} "
+            f"frames, sensitivity {num(rb.get('sensitivity'), '{:g}')}, "
+            f"{rb.get('coupling') or '?'}")
+
+    def _result_summary(self):
+        """One line for the folded "Last burst": frames, time, I/Q
+        saturation, mean R."""
+        result = self.last_result
+        if not result:
+            return NO_BURST_TEXT
+        burst = result["burst"]
+        stats_i, stats_q = result["stats_i"], result["stats_q"]
+        r = getattr(self, "last_r_statistics", None)
+        r_mean = r.get("mean") if isinstance(r, dict) else getattr(r, "mean", None)
+        r_text = "R —" if r_mean is None else f"R mean {r_mean:.1f}"
+        return (f"{burst.i.shape[0]} frames, {burst.acquire_s:.2f} s, saturated "
+                f"I {100 * stats_i.saturated_fraction:.2f} % / "
+                f"Q {100 * stats_q.saturated_fraction:.2f} %, {r_text}")
 
     def _show_image(self, *_):
         kind = self.image_combo.currentText()
@@ -1519,6 +1638,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.last_r_statistics = None
             self.result_labels["r"].setText(
                 "—" if not self.last_result else f"— ({problem})")
+        self.result_section.set_summary(self._result_summary())
         self._update_roi_frames()
         running = self.burst_running()
         self.clear_background_button.setEnabled(bg is not None and not running)

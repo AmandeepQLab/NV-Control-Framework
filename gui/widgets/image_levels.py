@@ -94,9 +94,12 @@ class ImageLevelsSection(CollapsibleSection):
     levels_changed = pyqtSignal(object)
 
     def __init__(self, view_key, apply_levels, *, histogram=None, decimals=3,
-                 unit="", title="Levels", parent=None):
+                 unit="", title="Levels", remember_expanded=True, parent=None):
+        """*remember_expanded*=False: always folded at construction (the
+        open/closed state is not stored; the levels preferences still are)."""
         super().__init__(
-            title, settings_key=f"{view_key}/levels", parent=parent,
+            title, settings_key=f"{view_key}/levels" if remember_expanded else None,
+            parent=parent,
             tooltip=("Show or hide the colour-range (levels) controls of this "
                      "image. Display only: the data are never changed."))
         self._view_key = view_key

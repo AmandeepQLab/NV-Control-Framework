@@ -23,7 +23,7 @@ from datetime import datetime
 
 import numpy as np
 import pyqtgraph as pg  # type: ignore
-from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from PyQt6.QtCore import QObject, QRectF, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
     QPushButton, QVBoxLayout, QWidget,
@@ -34,13 +34,61 @@ from framework import lockin_odmr as lo
 from framework import mw_chop as chop
 from gui import style
 from gui.widgets import run_button
-from gui.widgets.collapsible_section import CollapsibleSection
+from gui.widgets.collapsible_section import (
+    CollapsibleSection, load_display_state, save_display_state,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 # Image selector entry for S at the point selected on the spectrum.
 SWEEP_IMAGE_KIND = "Sweep: S at selected point"
 THETA_TEXTS = ("Auto", "Manual")
+# The ROI rectangle in the UI-state store (display/<key>/...; never setupInfo.json).
+ROI_STATE_KEY = "lockin/roi"
+SENSOR_SHAPE = (542, 512)       # heliCam C4 S41U: rows, columns
+# The ROI rectangle on the image: bright, 2 px, large handles, above the image.
+ROI_PEN = pg.mkPen((255, 0, 255), width=2)
+ROI_HOVER_PEN = pg.mkPen((255, 255, 0), width=2)
+ROI_HANDLE_SIZE = 12
+ROI_Z_VALUE = 100
+ROI_FIELDS = ("x0", "y0", "x1", "y1")
+ROI_FIELD_WIDTH = 70           # px: room for four digits and the arrows
+
+
+def default_roi(shape):
+    """The default ROI (x0, y0, x1, y1): the central half of an image of
+    *shape* (rows, cols)."""
+    height, width = shape
+    return normalise_roi((width // 4, height // 4, width - width // 4,
+                          height - height // 4), shape)
+
+
+def normalise_roi(rect, shape):
+    """*rect* (x0, y0, x1, y1) as whole pixels inside an image of *shape*
+    (rows, cols), at least one pixel wide and high: x0 in 0..W-1, x1 in
+    x0+1..W (y likewise)."""
+    height, width = (max(1, int(v)) for v in shape)
+    x0, y0, x1, y1 = (int(round(float(v))) for v in rect)
+    x0 = min(max(x0, 0), width - 1)
+    y0 = min(max(y0, 0), height - 1)
+    x1 = min(max(x1, x0 + 1), width)
+    y1 = min(max(y1, y0 + 1), height)
+    return (x0, y0, x1, y1)
+
+
+def _stored_roi(value):
+    """A stored ROI (list of four numbers or strings) or None."""
+    try:
+        values = [int(round(float(v))) for v in value]
+    except (TypeError, ValueError):
+        return None
+    return tuple(values) if len(values) == 4 else None
+
+
+def _to_bool(value):
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1")
+    return bool(value)
 
 
 def _tipped(text, field):
@@ -183,7 +231,7 @@ class LockInOdmrSweep(QObject):
     def _build_section(self):
         w = self.window
         self.section = CollapsibleSection(
-            "Lock-in ODMR sweep", settings_key="lockin/odmr_sweep", summary_inline=True)
+            "Lock-in ODMR sweep")
         form = self.section.body_layout()
         defaults = lo.SweepSettings()
         self.start_spin = style.double_spin(
@@ -315,13 +363,8 @@ class LockInOdmrSweep(QObject):
         self.plot.addItem(self.selected_line)
         self.plot.scene().sigMouseClicked.connect(self._on_plot_clicked)
         layout.addWidget(self.plot, 1)
+        layout.addLayout(self._build_roi_row())
         row = QHBoxLayout()
-        self.roi_check = QCheckBox("ROI rectangle")
-        self.roi_check.setToolTip(
-            "Off: the ROI is the whole frame. On: a rectangle on the image (drag and "
-            "resize it); the spectrum, R and auto θ use the pixels inside it.")
-        self.roi_check.toggled.connect(self._on_roi_toggled)
-        row.addWidget(self.roi_check)
         self.fit_button = QPushButton("Fit Lorentzian")
         self.fit_button.setToolTip(
             "Fit one Lorentzian (the ODMR window's fitter) to the spectrum shown: the "
@@ -342,6 +385,55 @@ class LockInOdmrSweep(QObject):
         self.fit_label.setWordWrap(True)
         self.fit_label.setToolTip("Result of \"Fit Lorentzian\".")
         layout.addWidget(self.fit_label)
+
+    def _build_roi_row(self):
+        """"ROI rectangle", the x0 / y0 / x1 / y1 fields and "Reset ROI"."""
+        row = QHBoxLayout()
+        self.roi_check = QCheckBox("ROI rectangle")
+        self.roi_check.setToolTip(
+            "Off: the ROI is the whole frame. On: a rectangle on the image (drag to move, "
+            "drag a corner handle to resize, or type x0, y0, x1, y1); the spectrum, R, "
+            "auto θ and the per-frame ROI phase use the pixels inside it. Kept inside the "
+            "sensor. The rectangle and this setting are remembered across restarts.")
+        self.roi_check.toggled.connect(self._on_roi_toggled)
+        row.addWidget(self.roi_check)
+        tips = {
+            "x0": "Left edge of the ROI, image pixels (column of the first pixel inside). "
+                  "Enter or leave the field to move the rectangle.",
+            "y0": "Top edge of the ROI, image pixels (row of the first pixel inside). "
+                  "Enter or leave the field to move the rectangle.",
+            "x1": "Right edge of the ROI, image pixels (one past the last column inside, "
+                  "so the width is x1 − x0). Enter or leave the field to move it.",
+            "y1": "Bottom edge of the ROI, image pixels (one past the last row inside, "
+                  "so the height is y1 − y0). Enter or leave the field to move it.",
+        }
+        self.roi_spins = {}
+        for key in ROI_FIELDS:
+            spin = style.int_spin(0, 100000, 0, "", tips[key])
+            spin.setKeyboardTracking(False)   # apply on Enter / focus out / arrows
+            spin.setMaximumWidth(ROI_FIELD_WIDTH)
+            spin.valueChanged.connect(self._on_roi_fields_edited)
+            self.roi_spins[key] = spin
+            row.addWidget(_tipped(key, spin))
+            row.addWidget(spin)
+        self.reset_roi_button = QPushButton("Reset ROI")
+        self.reset_roi_button.setToolTip(
+            "Put the ROI rectangle back to its default: the central half of the image "
+            "(width and height halved, centred).")
+        self.reset_roi_button.clicked.connect(self.reset_roi)
+        row.addWidget(self.reset_roi_button)
+        row.addStretch(1)
+        self._syncing_roi = False
+        self._roi = default_roi(self._image_shape())
+        stored = _stored_roi(load_display_state(f"{ROI_STATE_KEY}/rect"))
+        if stored is not None:
+            self._roi = normalise_roi(stored, self._image_shape())
+        self._roi_enabled_at_start = _to_bool(
+            load_display_state(f"{ROI_STATE_KEY}/enabled", False))
+        self._update_roi_ranges()
+        self._show_roi_fields()
+        self._update_roi_fields_enabled()
+        return row
 
     # ------------------------------------------------------------------
     # settings
@@ -693,39 +785,69 @@ class LockInOdmrSweep(QObject):
     # ---- ROI ---------------------------------------------------------------
 
     def _image_shape(self):
+        """(rows, cols) of the lock-in image: the sweep's data, the last burst,
+        the camera's Width / Height, else the C4 sensor (542 × 512)."""
         if self.data is not None and self.data.shape is not None:
-            return self.data.shape
+            return tuple(self.data.shape)
         result = self.window.last_result
         if result:
-            return result["burst"].i.shape[1:]
+            return tuple(result["burst"].i.shape[1:])
         identity = getattr(self.window.camera, "identity", None) or {}
         if identity.get("height") and identity.get("width"):
             return (int(identity["height"]), int(identity["width"]))
-        return (542, 512)
+        return SENSOR_SHAPE
 
     def roi_rect(self):
         """The ROI (x0, y0, x1, y1) in image pixels, or None (whole frame)."""
         return self._roi_rect()
 
     def _roi_rect(self):
-        if self.roi_item is None:
+        if not self.roi_check.isChecked():
             return None
-        x, y = self.roi_item.pos()
-        w, h = self.roi_item.size()
-        return lo.clip_roi((x, y, x + w, y + h), self._image_shape())
+        return lo.clip_roi(self._roi, self._image_shape())
+
+    def roi_fields(self):
+        """The rectangle in the x0, y0, x1, y1 fields (kept also while the
+        ROI is off)."""
+        return tuple(self.roi_spins[k].value() for k in ROI_FIELDS)
+
+    def restore_roi(self):
+        """Tick "ROI rectangle" if it was on at the last exit (the window
+        calls this once its image view exists)."""
+        if self._roi_enabled_at_start and not self.roi_check.isChecked():
+            self.roi_check.setChecked(True)
+
+    def _make_roi_item(self):
+        height, width = self._image_shape()
+        x0, y0, x1, y1 = self._roi
+        item = pg.ROI([x0, y0], [x1 - x0, y1 - y0], pen=ROI_PEN, hoverPen=ROI_HOVER_PEN,
+                      handlePen=ROI_PEN, handleHoverPen=ROI_HOVER_PEN,
+                      maxBounds=QRectF(0, 0, width, height), snapSize=1.0,
+                      translateSnap=True, scaleSnap=True, removable=False)
+        item.handleSize = ROI_HANDLE_SIZE
+        item.addScaleHandle([1, 1], [0, 0])
+        item.addScaleHandle([0, 0], [1, 1])
+        item.addScaleHandle([1, 0], [0, 1])
+        item.addScaleHandle([0, 1], [1, 0])
+        item.setZValue(ROI_Z_VALUE)
+        item.setToolTip("Lock-in ODMR ROI: drag to move, drag a corner handle to resize. "
+                        "Kept inside the sensor.")
+        item.sigRegionChanged.connect(self._on_roi_dragging)
+        item.sigRegionChangeFinished.connect(self._on_roi_drag_finished)
+        return item
 
     def _on_roi_toggled(self, on):
         view = self.window.image_view
         if on and self.roi_item is None:
-            height, width = self._image_shape()
-            self.roi_item = pg.RectROI([width // 4, height // 4], [width // 2, height // 2],
-                                       pen=pg.mkPen("g", width=2))
-            self.roi_item.setToolTip("Lock-in ODMR ROI: drag to move, handle to resize.")
-            self.roi_item.sigRegionChangeFinished.connect(self._on_roi_changed)
+            self._roi = normalise_roi(self._roi, self._image_shape())
+            self.roi_item = self._make_roi_item()
             view.addItem(self.roi_item)
+            self._show_roi_fields()
         elif not on and self.roi_item is not None:
             view.removeItem(self.roi_item)
             self.roi_item = None
+        save_display_state(f"{ROI_STATE_KEY}/enabled", bool(on))
+        self._update_roi_fields_enabled()
         self._on_roi_changed()
 
     def set_roi(self, rect):
@@ -735,12 +857,95 @@ class LockInOdmrSweep(QObject):
             return
         if not self.roi_check.isChecked():
             self.roi_check.setChecked(True)
-        x0, y0, x1, y1 = rect
-        self.roi_item.setPos([x0, y0], finish=False)
-        self.roi_item.setSize([x1 - x0, y1 - y0], finish=False)
+        self._apply_roi(rect)
+
+    def reset_roi(self):
+        """"Reset ROI": the default rectangle (central half of the image)."""
+        self._apply_roi(default_roi(self._image_shape()))
+
+    def _apply_roi(self, rect):
+        """Move the rectangle (and the fields) to *rect*, clipped to the image."""
+        self._roi = normalise_roi(rect, self._image_shape())
+        self._show_roi_fields()
+        self._place_roi_item()
         self._on_roi_changed()
 
+    def _place_roi_item(self):
+        if self.roi_item is None:
+            return
+        x0, y0, x1, y1 = self._roi
+        self._syncing_roi = True
+        try:
+            self.roi_item.setPos([x0, y0], update=False, finish=False)
+            self.roi_item.setSize([x1 - x0, y1 - y0], finish=False)
+        finally:
+            self._syncing_roi = False
+
+    def _item_rect(self):
+        x, y = self.roi_item.pos()
+        w, h = self.roi_item.size()
+        return normalise_roi((x, y, x + w, y + h), self._image_shape())
+
+    def _on_roi_dragging(self, *_):
+        """While the rectangle is dragged: the fields follow."""
+        if self._syncing_roi or self.roi_item is None:
+            return
+        self._roi = self._item_rect()
+        self._show_roi_fields()
+
+    def _on_roi_drag_finished(self, *_):
+        """Drag ended: snap to whole pixels inside the image, then update."""
+        if self._syncing_roi or self.roi_item is None:
+            return
+        self._roi = self._item_rect()
+        self._place_roi_item()
+        self._show_roi_fields()
+        self._on_roi_changed()
+
+    def _on_roi_fields_edited(self, *_):
+        if self._syncing_roi:
+            return
+        self._apply_roi(self.roi_fields())
+
+    def _show_roi_fields(self):
+        self._syncing_roi = True
+        try:
+            for key, value in zip(ROI_FIELDS, self._roi):
+                self.roi_spins[key].setValue(int(value))
+        finally:
+            self._syncing_roi = False
+
+    def _update_roi_ranges(self):
+        height, width = self._image_shape()
+        self._syncing_roi = True
+        try:
+            for key, top in (("x0", width - 1), ("y0", height - 1), ("x1", width),
+                             ("y1", height)):
+                self.roi_spins[key].setRange(0 if key.endswith("0") else 1, top)
+        finally:
+            self._syncing_roi = False
+
+    def _update_roi_fields_enabled(self):
+        on = self.roi_check.isChecked()
+        for spin in self.roi_spins.values():
+            spin.setEnabled(on)
+
+    def update_roi_bounds(self):
+        """The image shape may have changed (a burst, the sweep's data):
+        field ranges, the drag bounds and the rectangle follow."""
+        shape = self._image_shape()
+        self._update_roi_ranges()
+        if self.roi_item is not None:
+            self.roi_item.maxBounds = QRectF(0, 0, shape[1], shape[0])
+        rect = normalise_roi(self._roi, shape)
+        if rect != tuple(self._roi):
+            self._apply_roi(rect)
+        else:
+            self._show_roi_fields()
+
     def _on_roi_changed(self, *_):
+        if self.roi_check.isChecked():
+            save_display_state(f"{ROI_STATE_KEY}/rect", [int(v) for v in self._roi])
         if self.data is not None and self.data.shape is not None:
             self.data.set_roi(self._roi_rect())
             self.fit = None
