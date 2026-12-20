@@ -104,6 +104,7 @@ sys.addaudithook(_audit)
 ALLOWED_FILES = frozenset(
     {
         "test_acquisition_state.py",
+        "test_wheel_guard.py",
         "test_andor_binning.py",
         "test_app_exit.py",
         "test_baseline_correction.py",

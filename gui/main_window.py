@@ -24,6 +24,7 @@ from gui.odmr_analysis_window import ODMRAnalysisWindow
 from gui.zero_field_window import ZeroFieldWindow
 from gui.pyqtgraph_teardown import clear_view_registry
 from gui import style
+from gui.wheel_guard import install_wheel_guard
 from gui.widgets.collapsible_section import enable_state_persistence
 from framework.camera_ownership import (
     apply_live_acquisition_state,
@@ -1667,6 +1668,9 @@ def main():
     # sections (tests and scripts that build windows directly get neither,
     # so they always see the documented defaults).
     style.apply_app_style(app)
+    # The mouse wheel only changes a combo/spin box that has focus; over an
+    # unfocused one it scrolls the panel (gui/wheel_guard.py).
+    install_wheel_guard(app)
     enable_state_persistence()
 
     windows = []
