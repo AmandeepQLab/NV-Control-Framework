@@ -19,6 +19,11 @@ found commissioning SN 145066 on setup-2 (2026-12-03):
   that a reference is present. They are reported as upper limits. Without a
   reference the camera waits and fetch() times out.
 - Only one client may own the camera (close heliViewer first).
+- LockInReferenceFrequencyScaler is written in every mode: DivideBy4 for
+  quarter-period triggering (the reference on FI2 runs at 4 x f_ref; the
+  target frequency stays 1 x f_ref; RecordingStart on FI3, RisingEdge),
+  Off otherwise, so a previous session (heliViewer) can't leave DivideBy4
+  set. LockInReferenceTimeShift (µs) is written in every mode too.
 
 Thread rule: every public method takes the driver's lock, so calls from the
 GUI thread and a burst worker never interleave on the node map.
@@ -51,6 +56,7 @@ from hardware.lockin_camera.settings import (
     no_reference_message,
     recording_trigger_text,
     reference_text,
+    triggering_text,
     validate,
     validate_led,
 )
@@ -294,6 +300,7 @@ class HeliCamC4:
             if settings.recording_trigger:
                 put("TriggerMode", "On")
                 put("TriggerSource", settings.recording_trigger)
+                put("TriggerActivation", "RisingEdge")
             else:
                 put("TriggerMode", "Off")
             put("TriggerSelector", "FrameStart")
@@ -316,8 +323,23 @@ class HeliCamC4:
             put("AcquisitionBurstFrameCount", int(settings.burst_frames))
             put("LockInReferenceSourceType", settings.reference_source)
             if settings.external:
-                put("LockInReferenceFrequencyScaler", "Off")
+                put("LockInReferenceFrequencyScaler", settings.scaler)
                 put("LockInReferenceSourceSignal", settings.reference_input)
+            else:
+                # Not used with an Internal reference, but a previous client may
+                # have left DivideBy4 set: reset it where the camera allows.
+                try:
+                    put("LockInReferenceFrequencyScaler", settings.scaler)
+                except Exception as error:
+                    LOGGER.warning("Lock-in camera: LockInReferenceFrequencyScaler = Off not "
+                                   "writable with an Internal reference (%r)", error)
+            try:
+                put("LockInReferenceTimeShift", float(settings.time_shift_us))
+            except Exception as error:
+                if settings.time_shift_us:
+                    raise
+                LOGGER.warning("Lock-in camera: LockInReferenceTimeShift = 0 not writable "
+                               "(%r)", error)
             self._enable_part_chunks(put)
             self._apply_led(nm, settings.led)
             LOGGER.debug("Lock-in camera configured: %s", writes)
@@ -394,13 +416,48 @@ class HeliCamC4:
             "led_modulation_mode": self.led_state.get("modulation_mode"),
             "led_residual_amplitude_percent": self.led_state.get("residual_amplitude_percent"),
         }
+        rb.update(self._read_recording_nodes(nm))
         rb["recording_trigger"], rb["recording_trigger_kind"] = \
             self._read_recording_trigger(nm, settings.recording_trigger)
+        rb["reference_frequency_scaler"] = value("LockInReferenceFrequencyScaler")
+        rb["reference_time_shift_us"] = value("LockInReferenceTimeShift")
+        rb.update(quarter_period_read_back(settings))
+        if rb["reference_frequency_scaler"] not in (None, settings.scaler):
+            LOGGER.warning("Lock-in camera: LockInReferenceFrequencyScaler reads %s, %s was "
+                           "written", rb["reference_frequency_scaler"], settings.scaler)
         if settings.external and rb["reference_frequency_hz"] is not None:
             LOGGER.debug("External reference: LockInActualReferenceFrequency %.1f Hz "
                          "is an upper limit (target x (1 + deviation)), not a measurement",
                          rb["reference_frequency_hz"])
         return rb
+
+    @staticmethod
+    def _read_recording_nodes(nm):
+        """TriggerMode / TriggerSource / TriggerActivation with TriggerSelector
+        RecordingStart, as the camera reports them (None where unreadable).
+        Leaves TriggerSelector at FrameStart."""
+        values = {}
+        try:
+            nm.TriggerSelector.value = "RecordingStart"
+            for key, node in (("recording_trigger_mode", "TriggerMode"),
+                              ("recording_trigger_source", "TriggerSource"),
+                              ("recording_trigger_activation", "TriggerActivation")):
+                try:
+                    raw = getattr(nm, node).value
+                    values[key] = None if raw is None else str(raw).strip()
+                except Exception as error:
+                    values[key] = None
+                    LOGGER.debug("%s[RecordingStart] not readable: %r", node, error)
+        except Exception as error:
+            LOGGER.debug("TriggerSelector RecordingStart not selectable: %r", error)
+            values = {"recording_trigger_mode": None, "recording_trigger_source": None,
+                      "recording_trigger_activation": None}
+        finally:
+            try:
+                nm.TriggerSelector.value = "FrameStart"
+            except Exception as error:
+                LOGGER.debug("TriggerSelector back to FrameStart failed: %r", error)
+        return values
 
     @staticmethod
     def _read_recording_trigger(nm, requested):
@@ -696,6 +753,20 @@ class HeliCamC4:
             LOGGER.debug("Lock-in camera closed")
 
 
+def quarter_period_read_back(settings: LockInSettings) -> dict:
+    """The quarter-period keys of a read-back dict. N and t_off belong to the
+    Pulse Streamer's start trigger, not the camera: they are the requested
+    values ("start_trigger_kind")."""
+    q = settings.quarter_period
+    return {
+        "quarter_period": bool(q.enabled),
+        "start_trigger_divider": int(q.divider) if q.enabled else None,
+        "start_trigger_offset_ns": int(q.offset_ns) if q.enabled else None,
+        "start_trigger_kind": ("requested (Pulse Streamer lockInStartTrigger -> FI3)"
+                               if q.enabled else None),
+    }
+
+
 def configured_text(settings: LockInSettings, rb: dict, context=None) -> str:
     """The INFO line logged on every configure (driver and simulator).
     *context*: what else the caller set up for this burst, appended (the
@@ -721,7 +792,7 @@ def read_back_text(rb: dict) -> str:
             f"{num(rb.get('frame_rate_hz'), '{:.1f}')}/s{' (upper limit)' if limit else ''}, "
             f"NP {num(rb.get('n_periods'))}, frames {num(rb.get('burst_frames'))}, "
             f"sensitivity {num(rb.get('sensitivity'))}, {rb.get('coupling') or '?'}, "
-            f"{reference_text(rb)}, {recording_trigger_text(rb)}")
+            f"{reference_text(rb)}, {recording_trigger_text(rb)}, {triggering_text(rb)}")
     temps = rb.get("temperatures_c") or {}
     if temps:
         text += ", " + ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items())

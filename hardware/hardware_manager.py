@@ -514,7 +514,8 @@ class HardwareManager:
         channels = self.hardware.get("channels") or {}
         named = [(name, channels[key]) for key, name in
                  (("greenLaser", "laser"), ("MW", "MW"), ("detector", "detector"),
-                  ("lockInReference", "lock-in ref"))
+                  ("lockInReference", "lock-in ref"),
+                  ("lockInStartTrigger", "lock-in start trigger"))
                  if key in channels]
         if named:
             rows.append(("Channels", "", ", ".join(f"{n} {c}" for n, c in named)))

@@ -9,7 +9,11 @@ reference. With "MW chop" on, the reference also chops the microwave: the
 SG386 runs CW (RF on) and the MW switch channel (the ODMR's "MW") is a square
 wave with the same period, in phase or 180° shifted, with the laser gate held
 on as in CW ODMR (framework/mw_chop.py); stopping the reference switches RF
-off and returns every output to its idle level. The "Lock-in ODMR sweep"
+off and returns every output to its idle level. "Quarter-period triggering
+(DivideBy4, slip-free)" puts 4 x f_ref on the reference channel (the camera
+divides it by 4) and a start trigger on "lockInStartTrigger" (-> FI3,
+RecordingStart), so the lock-in phase neither slips nor changes between
+bursts (framework/lockin_reference.py). The "Lock-in ODMR sweep"
 section steps the SG386 frequency under the running MW chop and shows the
 spectrum of S = dI cos θ + dQ sin θ (gui/lockin_odmr_sweep.py,
 framework/lockin_odmr.py).
@@ -47,6 +51,7 @@ from PyQt6.QtWidgets import (
 from framework import lockin_analysis as analysis
 from framework import lockin_background as bgmod
 from framework import lockin_burst_saving
+from framework import lockin_reference as refmod
 from framework import mw_chop as chop
 from framework import pulse_streamer_use
 from gui import style
@@ -68,17 +73,26 @@ from hardware.lockin_camera.burst import part_layout_text
 from hardware.lockin_camera.heliCam_c4 import UPPER_LIMIT
 from hardware.lockin_camera.settings import (
     BURST_FRAMES_MAX, BURST_FRAMES_MIN, COUPLINGS, LED_FIELD_TEXT, LED_NODES,
-    REFERENCE_INPUTS, REFERENCE_MAX_HZ, REFERENCE_SOURCES, LedSettings,
-    LockInSettings, frame_periods, led_problem, recording_trigger_text,
-    reference_text, validate,
+    QUARTER_PERIOD_RECORDING_INPUT, QUARTER_PERIOD_REFERENCE_INPUT,
+    REFERENCE_INPUTS, REFERENCE_MAX_HZ, REFERENCE_SOURCES, TIME_SHIFT_MAX_US,
+    TIME_SHIFT_MIN_US, LedSettings, LockInSettings, QuarterPeriodSettings, frame_periods,
+    led_problem, quarter_period_problem, recording_trigger_text, reference_text,
+    triggering_text, validate,
 )
-from hardware.pulse_streamer.loop_sequence import frequency_hz, reference_period_ns
+from hardware.pulse_streamer.loop_sequence import (
+    START_TRIGGER_DIVIDER_DEFAULT, START_TRIGGER_DIVIDER_MAX, START_TRIGGER_DIVIDER_MIN,
+    START_TRIGGER_OFFSET_DEFAULT_NS, frequency_hz, loop_reference_hz, quarter_period_ns,
+    reference_period_ns, start_trigger_problem,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 OWNER = "the Lock-in Camera window"
 REFERENCE_CHANNEL_NAME = "lockInReference"
+START_TRIGGER_CHANNEL_NAME = refmod.START_TRIGGER_CHANNEL_NAME
 RECORDING_OFF = "Off (start at once)"
+RECORDING_CHOICES = (RECORDING_OFF, "FI2", "FI3")
+QUARTER_PERIOD_LABEL = "Quarter-period triggering (DivideBy4, slip-free)"
 
 BURST_TOOLTIP = {
     run_button.IDLE: "Configure the lock-in camera with the settings below and take one "
@@ -150,11 +164,13 @@ class BurstWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, camera, settings, background=False, mw_chop=None):
+    def __init__(self, camera, settings, background=False, mw_chop=None, reference_loop=None):
         super().__init__()
         self.camera = camera
         self.settings = settings
         self.background = background
+        # The running Pulse Streamer pattern's record (or None), for metadata.
+        self.reference_loop = reference_loop
         # The running MW chop (framework/mw_chop.MwChop) or None.
         self.mw_chop = mw_chop
 
@@ -189,6 +205,7 @@ class BurstWorker(QObject):
             "beat": analysis.fit_beat(mean_i, mean_q),
             "settings": self.settings,
             "mw_chop": mw_record,
+            "reference_loop": self.reference_loop,
         }
 
     def _modulation_mode(self):
@@ -278,6 +295,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.camera = self.hardware.get("lockin_camera")
         self.pulse = self.hardware.get("pulse_streamer")
         self.reference_channel = (self.hardware.get("channels") or {}).get(REFERENCE_CHANNEL_NAME)
+        self.start_channel = (self.hardware.get("channels") or {}).get(START_TRIGGER_CHANNEL_NAME)
+        # The running loop's pattern (framework/lockin_reference.ReferenceLoop), or None.
+        self.reference_pattern = None
+        # Reference / input / recording trigger chosen before quarter-period
+        # triggering forced them (restored when it is switched off).
+        self._before_quarter = None
         self.microwave = self.hardware.get("microwave")
         # The running MW chop (framework/mw_chop.MwChop), or None.
         self.mw_chop = None
@@ -383,6 +406,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "the Pulse Streamer). External: the camera locks to the square wave on "
             "the reference input (Pulse Streamer ch4 -> FI2). Without a signal there "
             "the camera waits and the burst times out.")
+        self._reference_tooltip = self.reference_combo.toolTip()
         form.addRow(_tipped("Reference:", self.reference_combo), self.reference_combo)
         self.frequency_spin = style.double_spin(
             1.0, REFERENCE_MAX_HZ, 3, d.reference_frequency_hz, " Hz",
@@ -397,6 +421,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.reference_loop_button.setToolTip(
             "Loop a 50 % square wave at the frequency above on the Pulse Streamer's "
             "lock-in reference channel (into the camera's FI2), until switched off. "
+            "With quarter-period triggering it runs at 4 x the frequency, and the start "
+            "trigger (\"lockInStartTrigger\" -> FI3) runs too. "
             "Other outputs stay at their levels (magnet relays held, MW switch LOW). "
             "While it runs, ODMR and Zero Field refuse to start.")
         form.addRow(_tipped("Reference output:", self.reference_loop_button),
@@ -406,6 +432,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                                    "exact frequency (1 / whole-ns period).")
         form.addRow(self.loop_label)
         self._build_mw_chop(form)
+        self._build_quarter_period(form)
         self.n_periods_spin = style.int_spin(
             1, 100, d.n_periods, "",
             "Periods per frame (LockInTargetTimeConstantNPeriods): reference periods "
@@ -457,16 +484,30 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.input_combo.setToolTip(
             "Camera input of the external reference. FI2 is recommended by Heliotis "
             "and wired to Pulse Streamer ch4. RTIO6/7 only below 10 kHz.")
+        self._input_tooltip = self.input_combo.toolTip()
         ext.addRow(_tipped("Input:", self.input_combo), self.input_combo)
         self.recording_combo = QComboBox()
-        self.recording_combo.addItems([RECORDING_OFF, "FI2", "FI3", "RTIO6", "RTIO7"])
+        self.recording_combo.addItems(RECORDING_CHOICES)
+        if d.recording_trigger and d.recording_trigger not in RECORDING_CHOICES:
+            self.recording_combo.addItem(d.recording_trigger)   # from setupInfo.json
         self.recording_combo.setCurrentText(d.recording_trigger or RECORDING_OFF)
         self.recording_combo.setToolTip(
-            "RecordingStart trigger. Off: recording starts right after the software "
-            "trigger. An input: it starts at that input's first rising edge, so every "
-            "burst starts at the same reference phase. FI2 with the reference also on "
-            "FI2 is untested (Heliotis's notebook uses two pins); try it at the rig.")
+            "RecordingStart trigger (TriggerMode On, TriggerActivation RisingEdge). Off: "
+            "recording starts right after the software trigger. FI2 / FI3: it starts at "
+            "that input's first rising edge. FI2 carries the reference (Pulse Streamer "
+            "\"lockInReference\"); FI3 the start trigger (\"lockInStartTrigger\", "
+            f"D{self.start_channel if self.start_channel is not None else '?'}), which "
+            "runs only with quarter-period triggering. Quarter-period triggering forces FI3.")
+        self._recording_tooltip = self.recording_combo.toolTip()
         ext.addRow(_tipped("Recording trigger:", self.recording_combo), self.recording_combo)
+        self.time_shift_spin = style.double_spin(
+            TIME_SHIFT_MIN_US, TIME_SHIFT_MAX_US, 3, d.time_shift_us, " µs",
+            "Advanced. LockInReferenceTimeShift: delays the camera's demodulation against "
+            "the reference by this time, in µs (0-489.6). Shifts the lock-in phase by "
+            "360° x shift x f_ref. Written at every configure (0 resets what an earlier "
+            "session left). Leave at 0 unless you want to move the phase on purpose; a "
+            "background taken with another shift is stale.")
+        ext.addRow(_tipped("Reference time shift:", self.time_shift_spin), self.time_shift_spin)
         self.external_section.set_summary_provider(self._external_summary)
         column.addWidget(self.external_section)
 
@@ -530,8 +571,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             widget.valueChanged.connect(self._refresh_expected_beat)
         self.reference_combo.currentTextChanged.connect(self._update_controls)
         for widget in (self.frequency_spin, self.n_periods_spin, self.sensitivity_spin,
-                       self.deviation_spin):
+                       self.deviation_spin, self.time_shift_spin):
             widget.valueChanged.connect(self._update_background_ui)
+        self.time_shift_spin.valueChanged.connect(self.external_section.refresh_summary)
+        self.frequency_spin.valueChanged.connect(self._refresh_quarter_period)
         for combo in (self.coupling_combo, self.input_combo):
             combo.currentTextChanged.connect(self._update_background_ui)
         # The LED's DC level is compared too (the pixel offset depends on it).
@@ -797,6 +840,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 f"{self.n_periods_spin.value()} periods, {self.frames_spin.value()} frames, "
                 f"sensitivity {self.sensitivity_spin.value():g}, "
                 f"{self.coupling_combo.currentText()}")
+        if self.quarter_check.isChecked():
+            text += ", quarter-period"
         if self.reference_loop_button.isChecked():
             running = self.mw_chop is not None and self.mw_chop.active
             text += "; reference + MW chop running" if running else "; reference running"
@@ -847,6 +892,153 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.mw_chop_check.toggled.connect(self._update_controls)
         form.addRow(self.mw_chop_section)
         self.mw_chop_section.refresh_summary()
+
+    def _build_quarter_period(self, form):
+        """The "Triggering" section under "Reference output" (folded): the
+        quarter-period checkbox in its header, the start trigger's divider N
+        and offset t_off, and what the Pulse Streamer will run."""
+        start = "?" if self.start_channel is None else self.start_channel
+        ref = "?" if self.reference_channel is None else self.reference_channel
+        self.quarter_check = QCheckBox(QUARTER_PERIOD_LABEL)
+        self._quarter_tooltip = (
+            "Slip-free, deterministic lock-in phase (verified in heliViewer, 2026-12-22). "
+            f"On: the Pulse Streamer's reference output (\"lockInReference\", D{ref} -> "
+            "camera FI2) runs at 4 x f_ref, and the camera divides it by 4 "
+            "(LockInReferenceFrequencyScaler = DivideBy4), so it makes no frequency of its "
+            "own and the demodulation does not slip. A start trigger "
+            f"(\"lockInStartTrigger\", D{start} -> camera FI3, RecordingStart, rising "
+            "edge) starts every recording at the same point of the pattern, so every burst "
+            "starts in the same quadrant. The camera target stays 1 x f_ref; P = 1/f_ref "
+            "is rounded to a multiple of 4 ns. Forces an External reference on FI2 and the "
+            "recording trigger FI3. Changing it while the reference runs restarts the "
+            "reference and makes the background stale. Not while a sweep or burst runs.")
+        self.quarter_check.setToolTip(self._quarter_tooltip)
+        self.quarter_section = CollapsibleSection(
+            "Triggering", checkbox=self.quarter_check, summary_inline=True,
+            tooltip="Show or hide the quarter-period triggering settings.")
+        body = self.quarter_section.body_layout()
+        self.start_divider_spin = style.int_spin(
+            START_TRIGGER_DIVIDER_MIN, START_TRIGGER_DIVIDER_MAX,
+            START_TRIGGER_DIVIDER_DEFAULT, "",
+            f"Start-trigger divider N ({START_TRIGGER_DIVIDER_MIN}-"
+            f"{START_TRIGGER_DIVIDER_MAX}, default {START_TRIGGER_DIVIDER_DEFAULT}): the "
+            f"start trigger on D{start} (-> camera FI3) is a 50 % square wave with a period "
+            "of N reference periods, and one pass of the looped pattern is N x P long. The "
+            "reference on FI2 runs at 4 x f_ref meanwhile. Only with quarter-period "
+            "triggering; locked while the reference runs.")
+        body.addRow(_tipped("Start-trigger divider N:", self.start_divider_spin),
+                    self.start_divider_spin)
+        self.start_offset_spin = style.double_spin(
+            0.0, 1_000_000.0, 3, START_TRIGGER_OFFSET_DEFAULT_NS / 1000.0, " µs",
+            f"Start-trigger offset t_off in µs (default "
+            f"{START_TRIGGER_OFFSET_DEFAULT_NS / 1000:g} µs): delay of the start "
+            f"trigger's rising edge on D{start} (-> camera FI3) after the pattern's start, "
+            "so it never coincides with an edge of the 4 x f_ref reference on FI2. Refused "
+            "within 5 µs of a reference edge or at P/2 or more. Rounded to whole ns. Only "
+            "with quarter-period triggering; locked while the reference runs.", step=1.0)
+        body.addRow(_tipped("Start-trigger offset:", self.start_offset_spin),
+                    self.start_offset_spin)
+        self.quarter_info_label = style.muted(QLabel())
+        self.quarter_info_label.setWordWrap(True)
+        self.quarter_info_label.setToolTip(
+            "What the Pulse Streamer runs with these settings: P (a multiple of 4 ns) and "
+            "the exact f_ref, the 4 x f_ref reference, the start trigger's period and "
+            "offset, or why the settings can't be used.")
+        body.addRow(self.quarter_info_label)
+        self.quarter_section.set_summary_provider(self._quarter_summary)
+        for widget in (self.start_divider_spin, self.start_offset_spin):
+            widget.valueChanged.connect(self._refresh_quarter_period)
+        self.quarter_check.toggled.connect(self._on_quarter_toggled)
+        form.addRow(self.quarter_section)
+
+    def quarter_settings(self) -> QuarterPeriodSettings:
+        return QuarterPeriodSettings(
+            enabled=self.quarter_check.isChecked(),
+            divider=self.start_divider_spin.value(),
+            offset_ns=int(round(self.start_offset_spin.value() * 1000.0)))
+
+    def quarter_period_unavailable(self):
+        """Why quarter-period triggering can't be used here, or None."""
+        if self.pulse is None or not hasattr(self.pulse, "start_loop"):
+            return "No Pulse Streamer connected."
+        return refmod.quarter_period_unavailable(self.hardware.get("channels"))
+
+    def _quarter_summary(self):
+        q = self.quarter_settings()
+        if not q.enabled:
+            return "Off"
+        return f"On: N {q.divider}, t_off {q.offset_ns / 1000:g} µs"
+
+    def _quarter_problem(self):
+        """Why the quarter-period settings in the form can't be used, or None."""
+        q = self.quarter_settings()
+        try:
+            period = quarter_period_ns(self.frequency_spin.value())
+        except ValueError as error:
+            return str(error)
+        return start_trigger_problem(period, q.divider, q.offset_ns)
+
+    def _refresh_quarter_period(self, *_):
+        if not hasattr(self, "quarter_info_label"):
+            return
+        q = self.quarter_settings()
+        reason = self.quarter_period_unavailable()
+        problem = self._quarter_problem()
+        if reason:
+            text = f"Not available: {reason}"
+        elif problem:
+            text = f"⚠ {problem}"
+        else:
+            period = quarter_period_ns(self.frequency_spin.value())
+            pattern = refmod.build_reference_loop(
+                period, self.reference_channel, quarter=replace(q, enabled=True),
+                start_channel=self.start_channel)
+            text = pattern.text()
+        self.quarter_info_label.setText(text)
+        self.quarter_section.refresh_summary()
+
+    def _on_quarter_toggled(self, checked):
+        """Force (or restore) the reference, input and recording trigger;
+        with the reference running, restart it in the new mode."""
+        unavailable = self.quarter_period_unavailable() if checked else None
+        if self.sweep_running() or self.burst_running() or unavailable:
+            # The checkbox is disabled then; refuse a programmatic change
+            # before anything is forced.
+            self.quarter_check.blockSignals(True)
+            self.quarter_check.setChecked(not checked)
+            self.quarter_check.blockSignals(False)
+            self.status_label.setText(
+                f"Quarter-period triggering not available: {unavailable}" if unavailable else
+                "Quarter-period triggering can't be changed while a sweep or burst runs.")
+            return
+        if checked:
+            self._before_quarter = (self.reference_combo.currentText(),
+                                    self.input_combo.currentText(),
+                                    self.recording_combo.currentText())
+            self.reference_combo.setCurrentText("External")
+            self.input_combo.setCurrentText(QUARTER_PERIOD_REFERENCE_INPUT)
+            self.recording_combo.setCurrentText(QUARTER_PERIOD_RECORDING_INPUT)
+        elif self._before_quarter is not None:
+            reference, reference_input, recording = self._before_quarter
+            self._before_quarter = None
+            self.reference_combo.setCurrentText(reference)
+            self.input_combo.setCurrentText(reference_input)
+            self.recording_combo.setCurrentText(recording)
+        mode = "on" if checked else "off"
+        LOGGER.info("Quarter-period triggering %s", mode)
+        if self.reference_loop_button.isChecked():
+            self.stop_reference()
+            restarted = self.start_reference()
+            text = (f"Quarter-period triggering {mode}: reference "
+                    + ("restarted" if restarted else "stopped (restart failed)"))
+            if self.background is not None:
+                text += "; the background is stale, take a new one"
+            self.status_label.setText(text + ".")
+        elif self.background is not None:
+            self.status_label.setText(f"Quarter-period triggering {mode}: the background is "
+                                      "stale, take a new one.")
+        self._refresh_quarter_period()
+        self._update_controls()
 
     def _default_mw_power(self):
         source = self._mw_power_source
@@ -944,7 +1136,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
     def _effective_reference_hz(self):
         loop = getattr(self.pulse, "loop", None)
         if self.reference_combo.currentText() == "External" and loop:
-            return loop["frequency_hz"]
+            return loop_reference_hz(loop)
         return self.frequency_spin.value()
 
     def _refresh_expected_beat(self, *_):
@@ -974,12 +1166,33 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                             frequency_hz=self.led_frequency_spin.value(),
                             amplitude_percent=self.led_amplitude_spin.value(),
                             offset_percent=self.led_offset_spin.value()),
+            time_shift_us=self.time_shift_spin.value(),
         )
+        quarter = self.quarter_settings()
+        if quarter.enabled:
+            # External on FI2, recording trigger FI3; target f_ref (1 x).
+            settings = settings.with_quarter_period(
+                True, divider=quarter.divider, offset_ns=quarter.offset_ns)
+            settings = replace(settings, reference_frequency_hz=frequency_hz(
+                quarter_period_ns(settings.reference_frequency_hz)))
+        else:
+            settings = replace(settings, quarter_period=quarter)
         loop = getattr(self.pulse, "loop", None)
         if settings.external and loop and self.reference_channel in loop.get("channels", ()):
-            # The camera's target is the exact frequency being looped.
-            settings = replace(settings, reference_frequency_hz=loop["frequency_hz"])
+            # The camera's target is the exact f_ref being looped (1 / P,
+            # also with quarter-period triggering, whose reference output
+            # runs at 4 x f_ref).
+            settings = replace(settings, reference_frequency_hz=loop_reference_hz(loop))
         return settings
+
+    def reference_loop_record(self):
+        """The running loop's pattern for metadata, or None without one."""
+        if not getattr(self.pulse, "loop", None):
+            return None
+        pattern = (self.mw_chop.pattern(self.mw_chop.gate != chop.HELD_OFF)
+                   if self.mw_chop is not None and self.mw_chop.active
+                   else self.reference_pattern)
+        return None if pattern is None else pattern.record()
 
     # ------------------------------------------------------------------
     # experiment lock (MainWindow's experiment_started / _finished)
@@ -993,6 +1206,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             # The experiment owns the SG386 and the switch now: forget the
             # chop without sending anything.
             self.mw_chop = None
+            self.reference_pattern = None
             self._set_loop_button(False)
             pulse_streamer_use.release(self.pulse, OWNER)
         if self.sweep_running():
@@ -1063,6 +1277,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 self.mw_chop_check.setChecked(False)
         for widget in (self.mw_frequency_spin, self.mw_power_spin, self.mw_phase_combo):
             widget.setEnabled(chop_editable)
+        self._update_quarter_controls(loop_on, running, sweeping)
         self.mw_chop_section.refresh_summary()
         self.lockin_section.refresh_summary()
         self.take_background_button.setEnabled(blocked is None and not running)
@@ -1071,6 +1286,35 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self._refresh_expected_beat()
         self._update_background_ui()
         self.sweep.update_controls(blocked)
+
+    def _update_quarter_controls(self, loop_on, running, sweeping):
+        """Quarter-period checkbox (not during a sweep or burst), its spin
+        boxes (not while the reference runs) and the controls it forces."""
+        reason = self.quarter_period_unavailable()
+        if reason is not None:
+            if self.quarter_check.isChecked():
+                self.quarter_check.setChecked(False)
+            self.quarter_check.setEnabled(False)
+            self.quarter_check.setToolTip(f"Not available: {reason}")
+        else:
+            self.quarter_check.setEnabled(not running)
+            self.quarter_check.setToolTip(
+                ("Not while the lock-in ODMR sweep runs. " if sweeping else
+                 "Not while a burst runs. " if running else "") + self._quarter_tooltip)
+        on = self.quarter_check.isChecked()
+        for widget in (self.start_divider_spin, self.start_offset_spin):
+            widget.setEnabled(on and not loop_on and not running)
+        forced = (f"Set by quarter-period triggering: External reference on "
+                  f"{QUARTER_PERIOD_REFERENCE_INPUT} (4 x f_ref from the Pulse Streamer, "
+                  "divided by 4 in the camera) and the recording started by the start "
+                  f"trigger on {QUARTER_PERIOD_RECORDING_INPUT}. Switch quarter-period "
+                  "triggering off to change it.")
+        for widget, tooltip in ((self.reference_combo, self._reference_tooltip),
+                                (self.input_combo, self._input_tooltip),
+                                (self.recording_combo, self._recording_tooltip)):
+            widget.setEnabled(not on)
+            widget.setToolTip(forced if on else tooltip)
+        self._refresh_quarter_period()
 
     # ------------------------------------------------------------------
     # reference loop
@@ -1087,8 +1331,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         loop = getattr(self.pulse, "loop", None)
         if not loop:
             return "Pulse Streamer reference: off"
-        text = (f"Pulse Streamer reference: {loop['frequency_hz']:.4f} Hz "
-                f"(period {loop['period_ns']} ns) on ch{self.reference_channel}")
+        info = loop.get("info") or {}
+        if info.get("text"):
+            text = f"Pulse Streamer {info['text']}"
+        else:
+            text = (f"Pulse Streamer reference: {loop_reference_hz(loop):.4f} Hz "
+                    f"(period {loop['period_ns']} ns) on ch{self.reference_channel}")
         if self.mw_chop is not None and self.mw_chop.active:
             c = self.mw_chop
             laser = (f", laser ch{c.laser_channel} on" if c.laser_channel is not None
@@ -1118,26 +1366,47 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 QMessageBox.critical(self, "Reference not started", f"MW chop: {problem}")
                 self._set_loop_button(False)
                 return False
+        quarter = self.quarter_settings()
+        if quarter.enabled:
+            problem = self.quarter_period_unavailable() or self._quarter_problem()
+            if problem:
+                QMessageBox.critical(self, "Reference not started",
+                                     f"Quarter-period triggering: {problem}")
+                self._set_loop_button(False)
+                return False
         try:
-            period = reference_period_ns(self.frequency_spin.value())
+            period = refmod.period_for(self.frequency_spin.value(), quarter.enabled)
             pulse_streamer_use.claim(self.pulse, OWNER)
             if chop_settings.enabled:
                 mw = chop.MwChop(self.microwave, self.pulse, self.hardware.get("channels"),
-                                 chop_settings)
+                                 chop_settings, quarter=quarter)
                 actual = mw.start(frequency_hz(period))
                 self.mw_chop = mw
+                self.reference_pattern = mw.pattern()
+            elif quarter.enabled:
+                pattern = refmod.build_reference_loop(
+                    period, self.reference_channel, quarter=quarter,
+                    start_channel=self.start_channel)
+                pattern.start(self.pulse)
+                self.reference_pattern = pattern
+                actual = pattern.reference_hz
             else:
                 actual = self.pulse.start_reference_loop(frequency_hz(period),
                                                          self.reference_channel)
+                self.reference_pattern = refmod.build_reference_loop(
+                    reference_period_ns(actual), self.reference_channel)
         except Exception as error:
             LOGGER.error("Starting the lock-in reference failed: %r", error)
             self.mw_chop = None
+            self.reference_pattern = None
             if not self.burst_running():
                 pulse_streamer_use.release(self.pulse, OWNER)
             QMessageBox.critical(self, "Reference not started", str(error))
             self._set_loop_button(False)
             return False
         text = f"Reference running: {actual:.4f} Hz on ch{self.reference_channel}"
+        if quarter.enabled:
+            text = f"Reference running: {self.reference_pattern.text()}"
         if self.mw_chop is not None:
             text += f", MW chop {chop_settings.text()}, RF on"
         self.status_label.setText(text + ".")
@@ -1161,6 +1430,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             except Exception as error:
                 LOGGER.error("Stopping the lock-in reference failed: %r", error)
                 QMessageBox.critical(self, "Reference not stopped", str(error))
+        self.reference_pattern = None
         if not self.burst_running():
             pulse_streamer_use.release(self.pulse, OWNER)
         self.status_label.setText(text)
@@ -1178,6 +1448,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 LOGGER.warning("MW chop ended with it: switching the SG386 RF off")
                 self.mw_chop.abandon_rf_off()
                 self.mw_chop = None
+            self.reference_pattern = None
             if not self.burst_running():
                 pulse_streamer_use.release(self.pulse, OWNER)
             self.status_label.setText("Reference loop ended (replaced by another sequence).")
@@ -1237,7 +1508,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 f"Configuring and taking {settings.burst_frames} frames…{note}")
         self._thread = QThread()
         self._worker = BurstWorker(self.camera, settings, background=background,
-                                   mw_chop=self.mw_chop)
+                                   mw_chop=self.mw_chop,
+                                   reference_loop=self.reference_loop_record())
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.finished.connect(self._on_burst_finished)
@@ -1336,7 +1608,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             f_ref = read_back.get("reference_frequency_hz") or settings.reference_frequency_hz
             return f_ref / frame_periods(settings), "f_ref / periods per frame"
         loop = getattr(self.pulse, "loop", None)
-        f_ref = loop["frequency_hz"] if loop else settings.reference_frequency_hz
+        f_ref = loop_reference_hz(loop) if loop else settings.reference_frequency_hz
         return (f_ref / frame_periods(settings),
                 "nominal: f_ref / periods per frame (frames may be slightly longer; not measured)")
 
@@ -1391,7 +1663,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             f"{num(rb.get('n_periods'), '{}')} periods/frame, "
             f"{num(rb.get('burst_frames'), '{}')} frames, sensitivity "
             f"{num(rb.get('sensitivity'), '{:g}')}, {rb.get('coupling') or '?'}, "
-            f"{reference_text(rb)}, {recording_trigger_text(rb)}")
+            f"{reference_text(rb)}, {recording_trigger_text(rb)}; {triggering_text(rb)}")
         temps = rb.get("temperatures_c") or {}
         self.readback_labels["temperature"].setText(
             ", ".join(f"{k} {v:.1f} °C" for k, v in temps.items()) or "not readable")
@@ -1475,7 +1747,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         """(nominal frame period in s, how it was obtained)."""
         if settings.external:
             loop = getattr(self.pulse, "loop", None)
-            f_ref = loop["frequency_hz"] if loop else settings.reference_frequency_hz
+            f_ref = loop_reference_hz(loop) if loop else settings.reference_frequency_hz
         else:
             f_ref = read_back.get("reference_frequency_hz") or settings.reference_frequency_hz
         return (frame_periods(settings) / float(f_ref),
@@ -1670,6 +1942,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             },
             "phase_colormap": self.phase_colormap_name,
             "mw_chop": result.get("mw_chop") or chop.off_record(),
+            "reference_loop": result.get("reference_loop"),
             "roi_frames": self._roi_frames_record(result),
         }
         try:
@@ -1716,7 +1989,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                          f"(at most the fetch timeout, {self.timeout_spin.value():g} s).")
         if self.reference_loop_button.isChecked():
             facts.append(f"The reference on ch{self.reference_channel} stops (outputs back "
-                         "to their levels; magnet relays kept).")
+                         "to their levels; magnet relays kept)"
+                         + (f", and the start trigger on ch{self.start_channel}."
+                            if self.reference_pattern is not None
+                            and self.reference_pattern.quarter_period else "."))
             if self.mw_chop is not None:
                 facts.append("The MW chop stops: SG386 RF off, MW switch and laser gate "
                              "LOW.")

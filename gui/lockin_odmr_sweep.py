@@ -550,6 +550,10 @@ class LockInOdmrSweep(QObject):
         if w.reference_loop_button.isChecked() and w.mw_chop is None:
             return ("The reference runs without MW chop. Stop it (the sweep starts the "
                     "reference with MW chop itself) or switch MW chop on.")
+        if settings.quarter_period.enabled:
+            reason = w.quarter_period_unavailable() or w._quarter_problem()
+            if reason:
+                return f"Quarter-period triggering: {reason}"
         return None
 
     def start(self):
@@ -572,6 +576,8 @@ class LockInOdmrSweep(QObject):
                 return False
             self.started_reference = True
         settings = w.get_settings()   # the exact looped frequency
+        # The Pulse Streamer pattern (normal or quarter-period), for the file.
+        self.reference_loop = w.reference_loop_record()
         frequencies = lo.frequency_list(sweep)
         self.data = lo.SweepData(frequencies, sweep.sweeps, theta_mode=sweep.theta_mode,
                                  theta_deg=sweep.theta_deg, roi=self._roi_rect())
@@ -990,6 +996,7 @@ class LockInOdmrSweep(QObject):
             "lockin_settings": self.lockin_settings.to_dict(),
             "sweep_settings": self.sweep_settings.to_dict(),
             "mw_chop": summary.get("mw_chop"),
+            "reference_loop": getattr(self, "reference_loop", None),
             "read_back": summary.get("read_back"),
             "camera": getattr(w.camera, "identity", None),
             "started": summary.get("started"),

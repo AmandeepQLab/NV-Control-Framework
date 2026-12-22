@@ -25,7 +25,20 @@ SECTION = {
 }
 
 
-def config_with_lockin(section=SECTION, reference_channel=True):
+def _set_channel(pg, name, value):
+    """Add (value) or remove (None) one named channel of the in-memory copy."""
+    keep = [i for i, n in enumerate(pg["channelNames"]) if n != name]
+    pg["channelNames"] = [pg["channelNames"][i] for i in keep]
+    pg["channelValues"] = [pg["channelValues"][i] for i in keep]
+    if value is not None:
+        pg["channelNames"].append(name)
+        pg["channelValues"].append(value)
+
+
+def config_with_lockin(section=SECTION, reference_channel=True, start_trigger=0):
+    """The real config in memory, with the lock-in section and channels set
+    here (start_trigger None: no "lockInStartTrigger"), so the result does
+    not depend on what setupInfo.json currently holds."""
     config = ConfigManager("config/setupInfo.json")
     config.load()
     config.config = copy.deepcopy(config.config)
@@ -43,6 +56,7 @@ def config_with_lockin(section=SECTION, reference_channel=True):
         if "lockInReference" not in pg["channelNames"]:
             pg["channelNames"] = list(pg["channelNames"]) + ["lockInReference"]
             pg["channelValues"] = list(pg["channelValues"]) + [4]
+    _set_channel(config.config["pulseGenerator"], "lockInStartTrigger", start_trigger)
     return config
 
 
@@ -79,6 +93,11 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(camera.defaults.reference_input, "FI2")
         rows = [format_status_line(*row) for row in self.manager.startup_rows()]
         self.assertIn("Lock-in camera  SIM     simulated", rows)
+        self.assertTrue(rows[-1].endswith("lock-in ref 4, lock-in start trigger 0"), rows[-1])
+
+    def test_channels_row_without_start_trigger(self):
+        self.manager = _initialized(config_with_lockin(start_trigger=None))
+        rows = [format_status_line(*row) for row in self.manager.startup_rows()]
         self.assertTrue(rows[-1].endswith("lock-in ref 4"), rows[-1])
 
     def test_failure_is_a_warning_and_startup_continues(self):

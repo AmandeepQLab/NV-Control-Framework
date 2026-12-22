@@ -235,7 +235,7 @@ class PersistenceTests(_Base):
 
 
 class FoldedBlockTests(_Base):
-    TITLES = ("Lock-in", "MW chop", "Lock-in ODMR sweep", "External reference",
+    TITLES = ("Lock-in", "MW chop", "Triggering", "Lock-in ODMR sweep", "External reference",
               "LED test module", "Acquisition", "Levels", "Last burst",
               "Read back from the camera")
 

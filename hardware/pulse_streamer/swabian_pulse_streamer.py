@@ -251,7 +251,8 @@ class SwabianPulseStreamer:
         the lock-in reference nor leaves the relay at its old level.
         """
         if self.loop is not None:
-            self._stream_loop(self.loop["period_ns"], self.loop["windows"])
+            self._stream_loop(self.loop["period_ns"], self.loop["windows"],
+                              self.loop.get("info"))
             LOGGER.debug("sync_outputs: loop re-streamed with persistent levels %s",
                          self.persistent_outputs)
             return
@@ -279,24 +280,25 @@ class SwabianPulseStreamer:
         return OutputState(
             digi=[ch for ch, state in self.persistent_outputs.items() if state])
 
-    def _stream_loop(self, period_ns, high_windows):
+    def _stream_loop(self, period_ns, high_windows, info=None):
         compiled = compile_loop(period_ns, high_windows, self.persistent_outputs)
         seq = self.ps.createSequence()
         for ch, pattern in compiled.items():
             seq.setDigital(ch, pattern)
         self.ps.stream(seq, n_runs=PulseStreamer.REPEAT_INFINITELY,
                        final=self._persistent_state())
-        self.loop = loop_state(period_ns, high_windows)
+        self.loop = loop_state(period_ns, high_windows, info)
         return compiled
 
-    def start_loop(self, period_ns, high_windows):
+    def start_loop(self, period_ns, high_windows, info=None):
         """Loop one exact *period_ns* pass forever (no tail): channels in
         *high_windows* ({ch: [(start_ns, duration_ns)]}) are HIGH inside
         their windows, every other channel holds its persistent level.
         Replaces whatever was streaming. Returns the compiled patterns."""
-        compiled = self._stream_loop(period_ns, high_windows)
-        LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s",
-                    self.loop["frequency_hz"], int(period_ns), sorted(high_windows))
+        compiled = self._stream_loop(period_ns, high_windows, info)
+        LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s%s",
+                    self.loop["frequency_hz"], int(period_ns), sorted(high_windows),
+                    f"; {info['text']}" if info and info.get("text") else "")
         return compiled
 
     def start_reference_loop(self, frequency_hz, channel):

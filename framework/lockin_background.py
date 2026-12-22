@@ -80,6 +80,17 @@ def _same(a, b):
     return a == b
 
 
+def quarter_period_on(settings):
+    """Quarter-period triggering on (False for settings saved before it
+    existed)."""
+    return bool((_settings_dict(settings).get("quarter_period") or {}).get("enabled"))
+
+
+def time_shift_us(settings):
+    """LockInReferenceTimeShift in µs (0 for settings saved before it existed)."""
+    return float(_settings_dict(settings).get("time_shift_us") or 0.0)
+
+
 def led_dc_level(settings):
     """The LED test module's DC level in % of its range (its Offset), or
     None with the LED off. The modulation is not part of it."""
@@ -122,6 +133,12 @@ def mismatch(background_settings, settings, background_laser=None, laser=None):
     if bg.get("reference_source") == "External" or now.get("reference_source") == "External":
         fields += list(COMPARED_EXTERNAL_FIELDS)
     differ = [name for key, name in fields if not _same(bg.get(key), now.get(key))]
+    # Both change the demodulation phase (DivideBy4 vs the camera's own
+    # reference; the time shift moves the demodulation window).
+    if quarter_period_on(bg) != quarter_period_on(now):
+        differ.append("quarter-period triggering")
+    if not _same(time_shift_us(bg), time_shift_us(now)):
+        differ.append("reference time shift")
     if not _same(led_dc_level(bg), led_dc_level(now)):
         differ.append("LED DC level")
     if background_laser is not None and laser is not None and bool(background_laser) != bool(laser):
@@ -142,8 +159,13 @@ def settings_text(settings):
     sensitivity = "?" if sensitivity is None else f"{sensitivity:g}"
     dc = led_dc_level(s)
     led = "LED off" if dc is None else f"LED DC {dc:g} %"
-    return (f"{source} {frequency} Hz, {s.get('n_periods', '?')} periods/frame, "
+    text = (f"{source} {frequency} Hz, {s.get('n_periods', '?')} periods/frame, "
             f"sensitivity {sensitivity}, {s.get('coupling', '?')}, {led}")
+    if quarter_period_on(s):
+        text += ", quarter-period triggering"
+    if time_shift_us(s):
+        text += f", time shift {time_shift_us(s):g} µs"
+    return text
 
 
 @dataclass(frozen=True)

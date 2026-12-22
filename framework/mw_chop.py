@@ -27,6 +27,13 @@ Background: gate_off() re-streams the loop with the MW switch held LOW
 (reference and laser unchanged); gate_on() restores the chop. Re-streaming
 restarts the pattern at t = 0, so the reference has one phase jump at each
 transition (the camera's settle time follows it).
+
+Quarter-period triggering (MwChop(quarter=...), framework/lockin_reference.py):
+the reference channel carries 4 x f_ref, the MW switch and the laser are as
+above (repeated every period P, each MW edge on a reference rising edge), the
+"lockInStartTrigger" channel starts the camera's recordings, and one pass is
+N x P. The background holds only the MW switch LOW; the reference and the
+start trigger run on unchanged.
 """
 
 from __future__ import annotations
@@ -35,11 +42,15 @@ import logging
 import math
 from dataclasses import asdict, dataclass
 
-from hardware.pulse_streamer.loop_sequence import (
-    frequency_hz,
-    reference_period_ns,
-    square_wave,
+from framework.lockin_reference import (
+    START_TRIGGER_CHANNEL_NAME,
+    build_reference_loop,
+    mw_windows,
+    period_for,
+    quarter_period_unavailable,
 )
+from hardware.lockin_camera.settings import QuarterPeriodSettings
+from hardware.pulse_streamer.loop_sequence import frequency_hz, square_wave
 
 LOGGER = logging.getLogger(__name__)
 
@@ -93,18 +104,6 @@ def settings_problem(settings: MwChopSettings):
     if settings.phase_deg not in PHASES_DEG:
         return f"MW chop phase must be 0 or 180°, not {settings.phase_deg!r}."
     return None
-
-
-def mw_windows(period_ns, phase_deg):
-    """High windows of the MW switch: the first half period (0°, with the
-    reference's high half) or the second half (180°)."""
-    period_ns = int(period_ns)
-    half = period_ns // 2
-    if phase_deg == 0:
-        return [(0, half)]
-    if phase_deg == 180:
-        return [(half, period_ns - half)]
-    raise ValueError(f"MW chop phase must be 0 or 180°, not {phase_deg!r}")
 
 
 def chop_windows(period_ns, reference_channel, mw_channel, laser_channel=None,
@@ -189,20 +188,30 @@ class MwChop:
     """One MW chop: SG386 CW + the Pulse Streamer pattern. The window
     builds one per "Run reference" and drops it at "Stop reference"."""
 
-    def __init__(self, microwave, pulse, channel_map, settings: MwChopSettings):
+    def __init__(self, microwave, pulse, channel_map, settings: MwChopSettings,
+                 quarter: QuarterPeriodSettings = None):
         self.microwave = microwave
         self.pulse = pulse
         self.settings = settings
         self.reference_channel, self.mw_channel, self.laser_channel = channels_from(channel_map)
+        # Quarter-period triggering (off: the pattern is as before it existed).
+        self.quarter = quarter or QuarterPeriodSettings()
+        self.start_channel = (channel_map or {}).get(START_TRIGGER_CHANNEL_NAME)
         self.period_ns = None
         self.gate = None          # CHOPPING / HELD_OFF while running, else None
         self.active = False
 
     # ---- pattern ---------------------------------------------------------
 
+    def pattern(self, mw_on=True):
+        """The loop pass (framework/lockin_reference.ReferenceLoop)."""
+        return build_reference_loop(
+            self.period_ns, self.reference_channel, quarter=self.quarter,
+            start_channel=self.start_channel, mw_channel=self.mw_channel,
+            laser_channel=self.laser_channel, phase_deg=self.settings.phase_deg, mw_on=mw_on)
+
     def windows(self, mw_on=True):
-        return chop_windows(self.period_ns, self.reference_channel, self.mw_channel,
-                            self.laser_channel, self.settings.phase_deg, mw_on=mw_on)
+        return self.pattern(mw_on).windows
 
     @property
     def frequency_hz(self):
@@ -222,13 +231,16 @@ class MwChop:
                                      MW_CHANNEL_NAME: self.mw_channel})
         if reason:
             raise RuntimeError(reason)
-        self.period_ns = reference_period_ns(reference_frequency_hz)
-        windows = self.windows()   # checks the channels before anything is sent
+        if self.quarter.enabled and self.start_channel is None:
+            raise RuntimeError(quarter_period_unavailable(
+                {"lockInReference": self.reference_channel}))
+        self.period_ns = period_for(reference_frequency_hz, self.quarter.enabled)
+        pattern = self.pattern()   # checks channels and start trigger before anything is sent
         try:
             self.microwave.set_frequency(float(self.settings.frequency_hz))
             self.microwave.set_power(float(self.settings.power_dbm))
             self.microwave.rf_on()
-            self.pulse.start_loop(self.period_ns, windows)
+            pattern.start(self.pulse)
         except Exception:
             LOGGER.error("Starting the MW chop failed; switching RF off again")
             self._stop_steps()
@@ -236,10 +248,11 @@ class MwChop:
         self.active = True
         self.gate = CHOPPING
         LOGGER.info("MW chop started: %s, reference %.4f Hz on ch%s, MW switch ch%s, "
-                    "laser %s", self.settings.text(), self.frequency_hz,
+                    "laser %s%s", self.settings.text(), self.frequency_hz,
                     self.reference_channel, self.mw_channel,
                     f"ch{self.laser_channel} held on" if self.laser_channel is not None
-                    else "channel not configured")
+                    else "channel not configured",
+                    f"; {pattern.text()}" if self.quarter.enabled else "")
         return self.frequency_hz
 
     def _stop_steps(self):
@@ -282,14 +295,14 @@ class MwChop:
 
     def gate_off(self):
         """MW switch held LOW, reference and laser unchanged."""
-        self.pulse.start_loop(self.period_ns, self.windows(mw_on=False))
+        self.pattern(mw_on=False).start(self.pulse)
         self.gate = HELD_OFF
         LOGGER.info("MW chop: MW switch held off for the background (reference "
                     "%.4f Hz still running)", self.frequency_hz)
 
     def gate_on(self):
         """The chop again (after gate_off())."""
-        self.pulse.start_loop(self.period_ns, self.windows(mw_on=True))
+        self.pattern(mw_on=True).start(self.pulse)
         self.gate = CHOPPING
         LOGGER.info("MW chop: chop restored after the background (MW switch ch%s, "
                     "phase %d°)", self.mw_channel, self.settings.phase_deg)
@@ -329,6 +342,8 @@ class MwChop:
             "mw_channel": self.mw_channel,
             "laser_channel": self.laser_channel,
             "laser_held_on": self.laser_channel is not None,
+            "quarter_period": bool(self.quarter.enabled),
+            "reference_loop": self.pattern(mw_on=self.gate != HELD_OFF).record(),
         }
 
 

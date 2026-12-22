@@ -16,6 +16,12 @@ Camera window, not the camera's physics):
   burst raises LockInTimeout, as the real camera's fetch() does.
 - Read-back like the real camera: with an External reference the actual
   frequency and frame rate read target x (1 + deviation).
+- Quarter-period triggering: with LockInReferenceFrequencyScaler DivideBy4
+  the camera's f_ref is the reference channel's frequency / 4 (the
+  quarter-period loop puts 4 x f_ref there). A recording trigger on an
+  input waits for its Pulse Streamer channel (FI2 "lockInReference", FI3
+  "lockInStartTrigger") to be looping, else LockInTimeout. The lock-in
+  phase itself is not modelled.
 - The LED generator nodes like the real camera's: ranges (amplitude 1-100 %,
   offset 0-100 %, frequency 1-135000 Hz; a write outside them raises the
   camera's OutOfRange error) and SignalGeneratorModulationMode, whose Off
@@ -47,13 +53,16 @@ import time
 import numpy as np
 
 from hardware.lockin_camera.burst import LockInBurst, assemble_iq, planar_part_info
+from hardware.pulse_streamer.loop_sequence import loop_signal_hz
 from hardware.lockin_camera.heliCam_c4 import (
     EXACT, MODULATION_MODE_NODE, UPPER_LIMIT, configured_text, led_state_text,
+    quarter_period_read_back,
 )
 from hardware.lockin_camera.settings import (
     FULL_SCALE,
     HALF_SCALE,
     RECORDING_TRIGGER_READ_BACK,
+    SCALER_DIVIDE_BY_4,
     LedSettings,
     LockInCameraError,
     LockInSettings,
@@ -81,6 +90,8 @@ SIM_NV_DEPTH_COUNTS = 30.0
 SIM_NV_PHASE_DEG = 30.0
 SIM_NV_SPOT_FLOOR = 0.3
 MW_CHANNEL_NAME = "MW"
+# Which Pulse Streamer channel (by setupInfo.json name) drives each camera input.
+INPUT_CHANNEL_NAMES = {"FI2": REFERENCE_CHANNEL_NAME, "FI3": "lockInStartTrigger"}
 # The LED generator's node ranges (the real C4: SignalGeneratorAmplitude
 # minimum 1 %, measured at the rig as an OutOfRangeException for 0).
 SIM_LED_LIMITS = {
@@ -187,6 +198,13 @@ class SimLockInCamera:
                 # As the simulated camera reports it: what was written.
                 "recording_trigger": settings.recording_trigger,
                 "recording_trigger_kind": RECORDING_TRIGGER_READ_BACK,
+                "recording_trigger_mode": "On" if settings.recording_trigger else "Off",
+                "recording_trigger_source": settings.recording_trigger,
+                "recording_trigger_activation": "RisingEdge" if settings.recording_trigger
+                                                else None,
+                "reference_frequency_scaler": settings.scaler,
+                "reference_time_shift_us": float(settings.time_shift_us),
+                **quarter_period_read_back(settings),
                 "temperatures_c": {"Mainboard": 41.0, "Optic": 35.0},
                 "led_modulation_mode": self.led_state.get("modulation_mode"),
                 "led_residual_amplitude_percent":
@@ -281,14 +299,36 @@ class SimLockInCamera:
             self._led_generator_off()
             return True
 
-    def _external_reference_hz(self):
-        """The frequency the Pulse Streamer is looping on the reference
-        channel, or None."""
+    def _loop(self):
         pulse = self.pulse_streamer
-        loop = getattr(pulse, "loop", None) if pulse is not None else None
+        return getattr(pulse, "loop", None) if pulse is not None else None
+
+    def _external_reference_hz(self):
+        """The camera's f_ref from the square wave the Pulse Streamer is
+        looping on the reference channel (divided by 4 with the DivideBy4
+        scaler), or None without one."""
+        loop = self._loop()
         if not loop or self.reference_channel not in loop.get("channels", ()):
             return None
-        return 1e9 / loop["period_ns"]
+        signal = loop_signal_hz(loop)
+        if self.settings is not None and self.settings.scaler == SCALER_DIVIDE_BY_4:
+            return signal / 4.0
+        return signal
+
+    def _recording_trigger_missing(self):
+        """The recording trigger's input if nothing is looping on its
+        channel (the camera would wait for its edge), else None."""
+        source = self.settings.recording_trigger if self.settings else None
+        name = INPUT_CHANNEL_NAMES.get(source)
+        if name is None:
+            return None
+        channel = self.channel_map.get(name)
+        if name == REFERENCE_CHANNEL_NAME:
+            channel = self.reference_channel
+        loop = self._loop()
+        if loop and channel is not None and channel in loop.get("channels", ()):
+            return None
+        return source
 
     def _mw_chop_phase(self):
         """0 / 180 (deg) while the loop chops the MW channel with RF on, else
@@ -328,6 +368,12 @@ class SimLockInCamera:
                     raise LockInTimeout(no_reference_message(settings, timeout_s))
             else:
                 f_ref = settings.reference_frequency_hz
+            waiting = self._recording_trigger_missing()
+            if waiting:
+                time.sleep(min(timeout_s, SIM_TIMEOUT_WAIT_S))
+                raise LockInTimeout(
+                    f"No lock-in data within {timeout_s:g} s: no recording start trigger on "
+                    f"{waiting}? (RecordingStart waits for its first rising edge.)")
             frames = settings.burst_frames
             t = np.arange(frames) * frame_periods(settings) / f_ref
             base = HALF_SCALE + self._fixed_pattern

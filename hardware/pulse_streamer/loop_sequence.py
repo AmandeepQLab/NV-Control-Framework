@@ -9,6 +9,14 @@ MW switch channel, never persistent-high, stays LOW).
 
 The Pulse Streamer client pads channels only to the longest channel (no
 rounding to 8 ns), so any whole number of ns >= 2 works as a period.
+
+Quarter-period triggering (framework/lockin_reference.py): the reference
+channel carries 4 x f_ref (the camera divides it by 4: no frequency
+synthesis in the camera, so no demodulation slip), so the period P = 1/f_ref
+is rounded to a multiple of 4 ns (quarter_period_ns()) and P/4 is a whole
+number of ns. A start trigger (period N x P, delayed by an offset) starts
+every recording in the same quadrant; start_trigger_problem() keeps its
+edges away from the reference's edges. One loop pass is then N x P long.
 """
 
 from __future__ import annotations
@@ -17,6 +25,15 @@ import math
 
 DEFAULT_REFERENCE_FREQUENCY_HZ = 1037.0   # not a 50/100 Hz harmonic
 MIN_PERIOD_NS = 2
+
+# Quarter-period triggering: P is a multiple of this, so P/4 is whole ns.
+QUARTER_PERIOD_STEP_NS = 4
+START_TRIGGER_DIVIDER_MIN = 2
+START_TRIGGER_DIVIDER_MAX = 64
+START_TRIGGER_DIVIDER_DEFAULT = 8
+START_TRIGGER_OFFSET_DEFAULT_NS = 60_000
+# A start-trigger edge closer than this to a reference edge is refused.
+START_TRIGGER_EDGE_GUARD_NS = 5_000
 
 
 def reference_period_ns(frequency_hz) -> int:
@@ -31,6 +48,73 @@ def reference_period_ns(frequency_hz) -> int:
     if period < MIN_PERIOD_NS:
         raise ValueError(f"Reference frequency {f:g} Hz is too high for the Pulse Streamer")
     return period
+
+
+def quarter_period_ns(frequency_hz) -> int:
+    """P for quarter-period triggering: the multiple of 4 ns closest to
+    1 / frequency_hz, so the 4 x f_ref square wave has a whole-ns period P/4.
+    (1037.0002 Hz -> 964 320 ns -> 1037.0002 Hz.)"""
+    period = reference_period_ns(frequency_hz)
+    step = QUARTER_PERIOD_STEP_NS
+    period = int(round(1e9 / float(frequency_hz) / step)) * step
+    if period < 2 * step:
+        raise ValueError(f"Reference frequency {float(frequency_hz):g} Hz is too high for "
+                         "quarter-period triggering")
+    return period
+
+
+def reference_edges_ns(period_ns):
+    """Edge times (ns) of the 4 x f_ref square wave within one period P:
+    rising at k * P/4, falling at k * P/4 + (P/4)//2, k = 0..3."""
+    quarter = int(period_ns) // 4
+    half = quarter // 2
+    return sorted([k * quarter for k in range(4)] + [k * quarter + half for k in range(4)])
+
+
+def nearest_reference_edge_ns(time_ns, period_ns):
+    """Distance (ns) from *time_ns* to the nearest edge of the 4 x f_ref
+    square wave (which repeats every P/4)."""
+    quarter = int(period_ns) // 4
+    t = int(time_ns) % quarter
+    edges = (0, quarter // 2, quarter)
+    return min(abs(t - e) for e in edges)
+
+
+def start_trigger_problem(period_ns, divider, offset_ns,
+                          guard_ns=START_TRIGGER_EDGE_GUARD_NS):
+    """Why the start trigger (period *divider* x P, rising at *offset_ns*,
+    50 %) can't be used with the reference period *period_ns*, or None.
+
+    Refused: a divider outside 2-64; P not a multiple of 4 ns; an offset
+    < 0 or >= P/2; an offset (rising edge) or its falling edge
+    (offset + N x P/2) within *guard_ns* of an edge of the 4 x f_ref
+    reference. Since N x P/2 is a multiple of P/4, both edges sit at the
+    same place relative to the reference."""
+    try:
+        divider = int(divider)
+        offset_ns = int(offset_ns)
+        period_ns = int(period_ns)
+    except (TypeError, ValueError):
+        return "Start-trigger divider and offset must be whole numbers."
+    if not START_TRIGGER_DIVIDER_MIN <= divider <= START_TRIGGER_DIVIDER_MAX:
+        return (f"Start-trigger divider N must be {START_TRIGGER_DIVIDER_MIN}-"
+                f"{START_TRIGGER_DIVIDER_MAX}, not {divider}.")
+    if period_ns <= 0 or period_ns % QUARTER_PERIOD_STEP_NS:
+        return (f"Reference period {period_ns} ns is not a multiple of "
+                f"{QUARTER_PERIOD_STEP_NS} ns (P/4 must be whole ns).")
+    if offset_ns < 0 or offset_ns >= period_ns // 2:
+        return (f"Start-trigger offset {offset_ns / 1000:g} µs must be at least 0 and "
+                f"below half a reference period (P/2 = {period_ns / 2000:g} µs).")
+    quarter = period_ns // 4
+    for name, edge in (("rising", offset_ns), ("falling", offset_ns + divider * period_ns // 2)):
+        distance = nearest_reference_edge_ns(edge, period_ns)
+        if distance < guard_ns:
+            return (f"Start-trigger {name} edge at {edge / 1000:g} µs is only "
+                    f"{distance / 1000:g} µs from an edge of the 4 x f_ref reference "
+                    f"(period P/4 = {quarter / 1000:g} µs; edges every "
+                    f"{quarter / 2000:g} µs). Keep it at least {guard_ns / 1000:g} µs "
+                    "away, e.g. near a quarter of P/4.")
+    return None
 
 
 def frequency_hz(period_ns) -> float:
@@ -81,9 +165,34 @@ def compile_loop(period_ns, high_windows, persistent_outputs):
     return dict(sorted(compiled.items()))
 
 
-def loop_state(period_ns, high_windows):
-    """The description a driver keeps while a loop runs (driver.loop)."""
+def loop_state(period_ns, high_windows, info=None):
+    """The description a driver keeps while a loop runs (driver.loop).
+
+    "period_ns" / "frequency_hz" describe one loop pass. *info* (kept as
+    "info") describes what the pass carries; a quarter-period loop gives
+    "reference_period_ns" (P = 1/f_ref; the pass is N x P) and
+    "reference_signal_period_ns" (P/4, on the reference channel). Use
+    loop_reference_hz() for f_ref."""
     return {"period_ns": int(period_ns),
             "frequency_hz": frequency_hz(period_ns),
             "windows": {ch: list(w) for ch, w in high_windows.items()},
-            "channels": frozenset(high_windows)}
+            "channels": frozenset(high_windows),
+            "info": dict(info or {})}
+
+
+def loop_reference_hz(loop):
+    """f_ref of a running loop: 1 / P. P is the pass length, except for a
+    quarter-period loop (N periods per pass, see loop_state())."""
+    if not loop:
+        return None
+    period = (loop.get("info") or {}).get("reference_period_ns") or loop["period_ns"]
+    return frequency_hz(period)
+
+
+def loop_signal_hz(loop):
+    """Frequency of the square wave on the reference channel: f_ref, or
+    4 x f_ref for a quarter-period loop."""
+    if not loop:
+        return None
+    period = (loop.get("info") or {}).get("reference_signal_period_ns") or loop["period_ns"]
+    return frequency_hz(period)

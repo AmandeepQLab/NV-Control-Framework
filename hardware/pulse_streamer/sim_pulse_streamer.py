@@ -121,7 +121,8 @@ class SimPulseStreamer:
         real device.
         """
         if self.loop is not None:
-            self._stream_loop(self.loop["period_ns"], self.loop["windows"])
+            self._stream_loop(self.loop["period_ns"], self.loop["windows"],
+                              self.loop.get("info"))
         LOGGER.debug("sync_outputs -> %s (simulated)", self.persistent_outputs)
 
     def get_digital_output(self, channel):
@@ -139,15 +140,16 @@ class SimPulseStreamer:
             self.loop = None
             self.loop_patterns = None
 
-    def _stream_loop(self, period_ns, high_windows):
+    def _stream_loop(self, period_ns, high_windows, info=None):
         self.loop_patterns = compile_loop(period_ns, high_windows, self.persistent_outputs)
-        self.loop = loop_state(period_ns, high_windows)
+        self.loop = loop_state(period_ns, high_windows, info)
         return self.loop_patterns
 
-    def start_loop(self, period_ns, high_windows):
-        compiled = self._stream_loop(period_ns, high_windows)
-        LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s (simulated)",
-                    self.loop["frequency_hz"], int(period_ns), sorted(high_windows))
+    def start_loop(self, period_ns, high_windows, info=None):
+        compiled = self._stream_loop(period_ns, high_windows, info)
+        LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s%s (simulated)",
+                    self.loop["frequency_hz"], int(period_ns), sorted(high_windows),
+                    f"; {info['text']}" if info and info.get("text") else "")
         return compiled
 
     def start_reference_loop(self, frequency_hz, channel):

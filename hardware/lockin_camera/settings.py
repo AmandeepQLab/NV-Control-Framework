@@ -11,6 +11,13 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, field, replace
 
+from hardware.pulse_streamer.loop_sequence import (
+    START_TRIGGER_DIVIDER_DEFAULT,
+    START_TRIGGER_OFFSET_DEFAULT_NS,
+    quarter_period_ns,
+    start_trigger_problem,
+)
+
 # Output format: 10-bit I and Q (the "% 2**15 // 4" conversion).
 FULL_SCALE = 1023
 HALF_SCALE = 512           # FS/2: where I and Q sit with no AC signal
@@ -38,6 +45,40 @@ RECORDING_TRIGGER_INPUTS = (None, "FI2", "FI3", "RTIO6", "RTIO7")
 # because the camera's could not be read.
 RECORDING_TRIGGER_READ_BACK = "read back"
 RECORDING_TRIGGER_REQUESTED = "requested"
+
+# LockInReferenceFrequencyScaler values (Heliotis feature description).
+SCALER_OFF = "Off"
+SCALER_DIVIDE_BY_4 = "DivideBy4"
+# Quarter-period triggering's fixed camera inputs: the 4 x f_ref reference
+# (Pulse Streamer "lockInReference") on FI2, the recording start trigger
+# (Pulse Streamer "lockInStartTrigger") on FI3.
+QUARTER_PERIOD_REFERENCE_INPUT = "FI2"
+QUARTER_PERIOD_RECORDING_INPUT = "FI3"
+# LockInReferenceTimeShift range (µs), as heliViewer offers it.
+TIME_SHIFT_MIN_US = 0.0
+TIME_SHIFT_MAX_US = 489.6
+
+
+def triggering_text(read_back: dict) -> str:
+    """"scaler DivideBy4, time shift 0 µs, RecordingStart On FI3 RisingEdge,
+    start trigger N 8, t_off 60 µs" from a read-back dict ("?" for a value
+    that could not be read). The start trigger part only in quarter-period
+    mode (it comes from the Pulse Streamer, not the camera)."""
+    rb = read_back or {}
+
+    def value(key, fmt="{}"):
+        v = rb.get(key)
+        return "?" if v is None else fmt.format(v)
+
+    text = (f"scaler {value('reference_frequency_scaler')}, time shift "
+            f"{value('reference_time_shift_us', '{:g}')} µs, RecordingStart "
+            f"{value('recording_trigger_mode')}")
+    if rb.get("recording_trigger_mode") == "On":
+        text += f" {value('recording_trigger_source')} {value('recording_trigger_activation')}"
+    if rb.get("quarter_period"):
+        text += (f", start trigger N {value('start_trigger_divider')}, t_off "
+                 f"{value('start_trigger_offset_ns', '{:g}')} ns")
+    return text
 
 
 def recording_trigger_text(read_back: dict) -> str:
@@ -147,6 +188,27 @@ def validate_led(led: LedSettings, limits: dict | None) -> None:
 
 
 @dataclass(frozen=True)
+class QuarterPeriodSettings:
+    """Quarter-period triggering (slip-free, deterministic lock-in phase).
+
+    On: the Pulse Streamer's reference channel carries a 4 x f_ref square
+    wave into FI2 and the camera divides it by 4
+    (LockInReferenceFrequencyScaler = DivideBy4), so it synthesises no
+    frequency of its own and the demodulation does not slip; the Pulse
+    Streamer's "lockInStartTrigger" channel (into FI3) is a square wave of
+    period divider x P (P = 1/f_ref), rising *offset_ns* after the pattern's
+    start, and starts each recording (RecordingStart on FI3), so every burst
+    starts in the same quadrant. Verified in heliViewer on 2026-12-22."""
+
+    enabled: bool = False
+    divider: int = START_TRIGGER_DIVIDER_DEFAULT
+    offset_ns: int = START_TRIGGER_OFFSET_DEFAULT_NS
+
+    def to_dict(self):
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class LockInSettings:
     """One lock-in configuration (the camera's "target" values)."""
 
@@ -163,10 +225,29 @@ class LockInSettings:
     fetch_timeout_s: float = 10.0
     settle_s: float = 2.5
     led: LedSettings = field(default_factory=LedSettings)
+    # LockInReferenceTimeShift (µs), written in every mode.
+    time_shift_us: float = 0.0
+    quarter_period: QuarterPeriodSettings = field(default_factory=QuarterPeriodSettings)
 
     @property
     def external(self) -> bool:
         return self.reference_source == "External"
+
+    @property
+    def scaler(self) -> str:
+        """LockInReferenceFrequencyScaler to write."""
+        return SCALER_DIVIDE_BY_4 if self.quarter_period.enabled else SCALER_OFF
+
+    def with_quarter_period(self, enabled=True, **changes) -> "LockInSettings":
+        """These settings with quarter-period triggering on (its fixed inputs:
+        External reference on FI2, recording trigger FI3) or off (the rest
+        unchanged)."""
+        quarter = replace(self.quarter_period, enabled=bool(enabled), **changes)
+        if not enabled:
+            return replace(self, quarter_period=quarter)
+        return replace(self, quarter_period=quarter, reference_source="External",
+                       reference_input=QUARTER_PERIOD_REFERENCE_INPUT,
+                       recording_trigger=QUARTER_PERIOD_RECORDING_INPUT)
 
     def with_led(self, **changes) -> "LockInSettings":
         return replace(self, led=replace(self.led, **changes))
@@ -263,9 +344,40 @@ def validate(settings: LockInSettings) -> None:
         raise ValueError("Fetch timeout must be positive")
     if s.settle_s < 0:
         raise ValueError("Settle time must not be negative")
+    shift = s.time_shift_us
+    if (not isinstance(shift, (int, float)) or not math.isfinite(shift)
+            or not TIME_SHIFT_MIN_US <= shift <= TIME_SHIFT_MAX_US):
+        raise ValueError(f"Reference time shift must be {TIME_SHIFT_MIN_US:g}-"
+                         f"{TIME_SHIFT_MAX_US:g} µs, not {shift!r}")
+    problem = quarter_period_problem(s)
+    if problem:
+        raise ValueError(problem)
     problem = frame_rate_problem(s)
     if problem:
         raise ValueError(problem)
+
+
+def quarter_period_problem(settings: LockInSettings):
+    """Why the quarter-period settings can't be used, or None (also None
+    with the mode off)."""
+    q = settings.quarter_period
+    if not q.enabled:
+        return None
+    if not settings.external:
+        return ("Quarter-period triggering needs an External reference (the camera "
+                "divides the Pulse Streamer's 4 x f_ref square wave by 4).")
+    if settings.reference_input != QUARTER_PERIOD_REFERENCE_INPUT:
+        return (f"Quarter-period triggering takes the reference on "
+                f"{QUARTER_PERIOD_REFERENCE_INPUT}, not {settings.reference_input}.")
+    if settings.recording_trigger != QUARTER_PERIOD_RECORDING_INPUT:
+        return (f"Quarter-period triggering starts the recording on "
+                f"{QUARTER_PERIOD_RECORDING_INPUT} (the Pulse Streamer's start trigger), "
+                f"not {settings.recording_trigger or 'off'}.")
+    try:
+        period = quarter_period_ns(settings.reference_frequency_hz)
+    except ValueError as error:
+        return str(error)
+    return start_trigger_problem(period, q.divider, q.offset_ns)
 
 
 def no_reference_message(settings: LockInSettings, timeout_s: float) -> str:
