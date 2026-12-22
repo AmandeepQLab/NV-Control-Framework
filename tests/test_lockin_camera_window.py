@@ -107,12 +107,16 @@ class WindowTests(unittest.TestCase):
         self.assertIsNone(pulse_streamer_use.owner(self.pulse))  # released after burst
 
     def test_external_without_reference_times_out_with_hint(self):
+        # No reference channel: the window can't loop one (the burst would
+        # otherwise start it itself), so the camera waits and times out.
         w = self.window
+        w.reference_channel = None
         w.reference_combo.setCurrentText("External")
         w.timeout_spin.setValue(0.5)
         with self.assertLogs("gui.lockin_camera_window", "WARNING"):
             self._burst()
         self.assertIn("no reference on FI2?", w.status_label.text())
+        self.assertIsNone(self.pulse.loop)
 
     def test_reference_loop_and_external_burst(self):
         w = self.window
@@ -212,10 +216,11 @@ class WindowTests(unittest.TestCase):
         w.timeout_spin.setValue(0.5)
         w.start_burst()
         self.assertIn("test burst is running", w.close_confirmation().text())
-        with close_confirmation.auto_answer(True), self.assertLogs(level="WARNING"):
+        with close_confirmation.auto_answer(True):
             w.close()
             self.assertTrue(w.isVisible())
             self.assertTrue(_wait(lambda: not w.isVisible()))
+        self.assertIsNone(self.pulse.loop)          # the burst's reference stopped
 
 
 class _ConfigWithLockIn:

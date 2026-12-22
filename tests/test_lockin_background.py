@@ -130,12 +130,12 @@ class MathsTests(unittest.TestCase):
                              (dict(n_periods=20), "periods/frame"),
                              (dict(sensitivity=0.1), "sensitivity"),
                              (dict(coupling="DC"), "coupling"),
-                             (dict(reference_source="External"), "reference")):
+                             (dict(reference_source="External"), "reference"),
+                             (dict(burst_frames=60), "frames")):
             self.assertIn(name, bgmod.mismatch(base.to_dict(), replace(base, **change)), change)
-        # Not part of the comparison: frames, timeout, settle, blank periods, and
-        # the LED's modulation (amplitude, frequency).
-        same = replace(base, burst_frames=60, fetch_timeout_s=3.0, settle_s=0.0,
-                       blank_periods=2)
+        # Not part of the comparison: timeout, settle, blank periods, and the
+        # LED's modulation (amplitude, frequency).
+        same = replace(base, fetch_timeout_s=3.0, settle_s=0.0, blank_periods=2)
         self.assertEqual(bgmod.mismatch(base.to_dict(), same), [])
         led = LedSettings(enabled=True, offset_percent=20.0, amplitude_percent=10.0,
                           frequency_hz=1027.0)
@@ -354,12 +354,13 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(self.configured[-1].led.enabled)
         self.assertFalse(self.camera.led.enabled)
         self.assertIn("LED off", w.background_label.text())
-        # External without a reference: the burst fails, the LED comes back.
+        # The burst fails: the LED comes back.
         w.clear_background()
         w.led_check.setChecked(True)
         w.reference_combo.setCurrentText("External")
         w.timeout_spin.setValue(0.5)
-        self._run(w.take_background)
+        with patch.object(self.camera, "acquire_burst", side_effect=RuntimeError("no data")):
+            self._run(w.take_background)
         self.assertIsNotNone(w.last_error)
         self.assertIsNone(w.background)
         self.assertEqual(self.set_leds[-1], w.get_settings().led)
@@ -471,8 +472,12 @@ class WindowTests(unittest.TestCase):
         self._run(w.start_burst)
         w.image_combo.setCurrentText(bgmod.AMPLITUDE_R)
         self.assertFalse(w.background_warning.isVisible())
-        # Not compared: frame count, LED modulation frequency and amplitude.
-        w.frames_spin.setValue(30)
+        # Compared: the frame count.
+        frames = w.frames_spin.value()
+        w.frames_spin.setValue(frames + 2)
+        self.assertIn("frames", w.background_warning.text())
+        w.frames_spin.setValue(frames)
+        # Not compared: LED modulation frequency and amplitude.
         w.led_frequency_spin.setValue(900.0)
         w.led_amplitude_spin.setValue(50.0)
         self.assertFalse(w.background_warning.isVisible())

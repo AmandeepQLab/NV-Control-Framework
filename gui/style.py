@@ -199,6 +199,66 @@ def status_label(text="", tooltip=""):
     return label
 
 
+# Characters after which a WrappingLabel may break a long word (paths,
+# file names), so a word without spaces never sets the label's width.
+_BREAK_AFTER = ("\\", "/", "_")
+_ZERO_WIDTH_SPACE = "\u200b"
+WRAPPING_LABEL_MIN_WIDTH = 60
+
+
+class WrappingLabel(QLabel):
+    """A word-wrapped label that never asks for width: its size hints are at
+    most WRAPPING_LABEL_MIN_WIDTH px wide (the height follows the width it
+    is given), and a long word (a file path) may break after \\ / _. So a
+    long status message wraps instead of widening its column or moving a
+    splitter. text() returns the text as set; the tooltip is *tooltip*
+    followed by the full text."""
+
+    def __init__(self, text="", tooltip="", parent=None):
+        super().__init__(parent)
+        self.setWordWrap(True)
+        self._base_tooltip = tooltip or ""
+        self._full_text = ""
+        self.setText(text)
+
+    def setText(self, text):  # noqa: N802 (Qt name)
+        self._full_text = "" if text is None else str(text)
+        shown = self._full_text
+        for character in _BREAK_AFTER:
+            shown = shown.replace(character, character + _ZERO_WIDTH_SPACE)
+        super().setText(shown)
+        self._refresh_tooltip()
+
+    def text(self):
+        return self._full_text
+
+    def setToolTip(self, tooltip):  # noqa: N802 (Qt name)
+        self._base_tooltip = tooltip or ""
+        self._refresh_tooltip()
+
+    def base_tooltip(self):
+        return self._base_tooltip
+
+    def _refresh_tooltip(self):
+        parts = [p for p in (self._base_tooltip, self._full_text) if p]
+        super().setToolTip("\n\n".join(parts))
+
+    def minimumSizeHint(self):  # noqa: N802 (Qt name)
+        hint = super().minimumSizeHint()
+        hint.setWidth(min(hint.width(), WRAPPING_LABEL_MIN_WIDTH))
+        return hint
+
+    def sizeHint(self):  # noqa: N802 (Qt name)
+        hint = super().sizeHint()
+        hint.setWidth(min(hint.width(), WRAPPING_LABEL_MIN_WIDTH))
+        return hint
+
+
+def wrapping_label(text="", tooltip=""):
+    """A WrappingLabel: for status lines whose text can be long."""
+    return WrappingLabel(text, tooltip)
+
+
 def control_column(content):
     """The scrolling control column of an experiment window.
 

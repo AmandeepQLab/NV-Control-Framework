@@ -107,8 +107,13 @@ class SweepWorker(QObject):
     finished = pyqtSignal(object)           # summary dict
 
     def __init__(self, camera, microwave, mw_chop, settings, sweep, frequencies,
-                 sleep=time.sleep, clock=time.perf_counter):
+                 sleep=time.sleep, clock=time.perf_counter, loop_settle_s=0.0,
+                 loop_sleep=time.sleep):
         super().__init__()
+        # Wait before configuring: the reference loop was just started for
+        # the sweep (separate from *sleep*, the per-point settle).
+        self.loop_settle_s = loop_settle_s
+        self._loop_sleep = loop_sleep
         self.camera = camera
         self.microwave = microwave
         self.mw_chop = mw_chop
@@ -154,6 +159,8 @@ class SweepWorker(QObject):
                    "started": datetime.now()}
         t0 = self._clock()
         try:
+            if self.loop_settle_s > 0:
+                self._loop_sleep(self.loop_settle_s)
             record = self.mw_chop.record()
             summary["mw_chop"] = record
             summary["read_back"] = self.camera.configure(
@@ -209,6 +216,8 @@ class LockInOdmrSweep(QObject):
         self.thread = None
         self.worker = None
         self.started_reference = False
+        # Stop requested, the worker not finished yet ("Stopping…").
+        self.stopping = False
         self.summary = None
         self.saved_paths = None
         self.selected_point = None
@@ -307,22 +316,15 @@ class LockInOdmrSweep(QObject):
             "(frequencies, per-point dI/dQ images, backgrounds, θ, ROI, all settings) "
             "and a .json sidecar.")
         form.addRow(self.save_check)
-        buttons = QWidget()
-        row = QHBoxLayout(buttons)
-        row.setContentsMargins(0, 0, 0, 0)
+        # One toggle: "Start sweep" (green) / "Stop sweep" (red) / "Stopping…".
         self.start_button = QPushButton("Start sweep")
-        self.start_button.clicked.connect(self.start)
-        row.addWidget(self.start_button)
-        self.stop_button = QPushButton("Stop")
-        self.stop_button.setToolTip("Stop the sweep after the current burst; what was "
-                                    "measured is kept (and saved with \"Save data\").")
-        self.stop_button.clicked.connect(self.stop)
-        row.addWidget(self.stop_button)
-        form.addRow(buttons)
+        self.start_button.setMinimumHeight(32)
+        self.start_button.clicked.connect(self.toggle)
+        form.addRow(self.start_button)
         self.progress = QProgressBar()
         self.progress.setToolTip("Points measured of all points of all sweeps.")
         form.addRow(self.progress)
-        self.eta_label = style.muted(QLabel("ETA —"))
+        self.eta_label = style.muted(style.wrapping_label("ETA —"))
         self.eta_label.setToolTip("Estimated time left, from the mean time per burst so far "
                                   "(points and backgrounds).")
         form.addRow(self.eta_label)
@@ -338,7 +340,7 @@ class LockInOdmrSweep(QObject):
         self.theta_spin.valueChanged.connect(self._on_theta_changed)
         self.section.set_summary_provider(self._summary)
         self._update_dense_enabled()
-        self._style_start(run_button.IDLE)
+        self._style_start(self.BUTTON_IDLE)
 
     def _build_plot(self):
         self.plot_widget = QWidget()
@@ -501,28 +503,43 @@ class LockInOdmrSweep(QObject):
     def running(self):
         return self.thread is not None
 
-    def _style_start(self, state):
-        tips = {
-            run_button.IDLE: "Start the lock-in ODMR sweep: starts the MW chop if needed "
-                             "(External reference), takes a background with the MW switch "
-                             "held off, then one burst per frequency.",
-            run_button.RUNNING: "A sweep is running; \"Stop\" ends it after the current burst.",
-            run_button.BLOCKED: "Not available now (see the window status).",
-        }
-        text = {run_button.IDLE: "Start sweep", run_button.RUNNING: "Sweeping…",
-                run_button.BLOCKED: "Start sweep"}[state]
-        run_button.style_run_button(self.start_button, state, text, tips[state])
+    # Button states: (run_button state, text, tooltip).
+    BUTTON_IDLE = (run_button.IDLE, "Start sweep",
+                   "Start the lock-in ODMR sweep: starts the reference with the MW chop if "
+                   "it is off (External reference; stopped again when the sweep ends), "
+                   "takes a background with the MW switch held off, then one burst per "
+                   "frequency. A reference you started yourself is used and left running.")
+    BUTTON_RUNNING = (run_button.RUNNING, "Stop sweep",
+                      "Stop the sweep after the current burst. The points measured so far "
+                      "are kept (and saved with \"Save data\"); a reference the sweep "
+                      "started is stopped.")
+    BUTTON_STOPPING = (run_button.BLOCKED, "Stopping…",
+                       "Stopping: the current burst finishes, then the sweep ends and saves "
+                       "what it measured.")
+    BUTTON_BLOCKED = (run_button.BLOCKED, "Start sweep",
+                      "Not available now (a burst runs, or see the window status).")
+
+    def _style_start(self, button_state):
+        state, text, tooltip = button_state
+        run_button.style_run_button(self.start_button, state, text, tooltip)
+
+    def button_state(self, blocked=None):
+        if self.running():
+            return self.BUTTON_STOPPING if self.stopping else self.BUTTON_RUNNING
+        if blocked or self.window.burst_running():
+            return self.BUTTON_BLOCKED
+        return self.BUTTON_IDLE
+
+    def toggle(self):
+        """The Start / Stop toggle."""
+        if self.running():
+            self.stop()
+            return True
+        return self.start()
 
     def update_controls(self, blocked):
         running = self.running()
-        if running:
-            self._style_start(run_button.RUNNING)
-            self.start_button.setEnabled(False)     # "Stop" stops it
-        elif blocked or self.window.burst_running():
-            self._style_start(run_button.BLOCKED)
-        else:
-            self._style_start(run_button.IDLE)
-        self.stop_button.setEnabled(running)
+        self._style_start(self.button_state(blocked))
         for widget in (self.start_spin, self.stop_spin, self.points_spin, self.dense_check,
                        self.sweeps_spin, self.settle_spin, self.background_every_spin):
             widget.setEnabled(not running)
@@ -570,9 +587,19 @@ class LockInOdmrSweep(QObject):
             QMessageBox.critical(w, "Sweep not started", problem)
             return False
         self.started_reference = False
+        self.stopping = False
+        loop_settle_s = 0.0
         if w.mw_chop is None or not w.mw_chop.active:
+            # The reference with MW chop, started for the sweep and stopped
+            # when it ends.
             w.mw_chop_check.setChecked(True)
-            if not w.start_reference():
+            from gui.lockin_camera_window import LOOP_SWEEP, LoopStartError
+
+            try:
+                loop_settle_s = w.acquire_loop(LOOP_SWEEP, w.get_settings(), force=True)
+            except LoopStartError as error:
+                QMessageBox.critical(w, "Sweep not started",
+                                     f"The reference could not be started: {error}")
                 return False
             self.started_reference = True
         settings = w.get_settings()   # the exact looped frequency
@@ -600,7 +627,8 @@ class LockInOdmrSweep(QObject):
         self.eta_label.setText("ETA —")
         self.thread = QThread()
         self.worker = SweepWorker(w.camera, w.microwave, w.mw_chop, settings, sweep,
-                                  frequencies, sleep=self.sleep)
+                                  frequencies, sleep=self.sleep,
+                                  loop_settle_s=loop_settle_s, loop_sleep=w.loop_sleep)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.background_done.connect(self._on_background)
@@ -628,7 +656,9 @@ class LockInOdmrSweep(QObject):
     def stop(self):
         if self.worker is not None:
             self.worker.request_stop()
+            self.stopping = True
             self.window.status_label.setText("Stopping the sweep after the current burst…")
+            self.update_controls(self.window._blocked_reason())
 
     def _count_burst(self):
         self._bursts_done += 1
@@ -671,9 +701,9 @@ class LockInOdmrSweep(QObject):
         started it."""
         w = self.window
         if self.started_reference:
-            if w.reference_loop_button.isChecked():
-                w.stop_reference()
-            return "reference stopped, RF off"
+            from gui.lockin_camera_window import LOOP_SWEEP
+
+            return w.release_loop(LOOP_SWEEP) or "reference already stopped"
         if w.mw_chop is not None and w.mw_chop.active:
             frequency = w.mw_chop.settings.frequency_hz
             try:
@@ -711,6 +741,7 @@ class LockInOdmrSweep(QObject):
         thread = self.thread
         self.thread = None
         self.worker = None
+        self.stopping = False
         if thread is not None:
             thread.deleteLater()
         self.window._on_sweep_thread_finished()

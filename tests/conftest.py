@@ -170,6 +170,7 @@ ALLOWED_FILES = frozenset(
         "test_lockin_roi_frames.py",
         "test_lockin_window_layout.py",
         "test_lockin_quarter_period.py",
+        "test_lockin_reference_ownership.py",
         "test_live_frame_saving.py",
         "test_image_display_levels.py",
         "test_pulse_streamer_loop.py",

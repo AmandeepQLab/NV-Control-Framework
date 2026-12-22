@@ -286,7 +286,7 @@ class WindowTests(unittest.TestCase):
         for widget in (s.start_spin, s.stop_spin, s.points_spin, s.dense_check,
                        s.dense_centre_spin, s.dense_width_spin, s.dense_points_spin,
                        s.sweeps_spin, s.settle_spin, s.background_every_spin, s.theta_combo,
-                       s.theta_spin, s.save_check, s.start_button, s.stop_button, s.progress,
+                       s.theta_spin, s.save_check, s.start_button, s.progress,
                        s.eta_label, s.roi_check, s.fit_button, s.plot):
             self.assertTrue(widget.toolTip(), widget)
         self.window.mw_frequency_spin.setValue(2.8705)     # dense centre follows
@@ -407,8 +407,8 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(w.reference_loop_button.isEnabled())
         self.assertFalse(w.burst_button.isEnabled())
         self.assertFalse(w.take_background_button.isEnabled())
-        self.assertFalse(s.start_button.isEnabled())
-        self.assertTrue(s.stop_button.isEnabled())
+        self.assertTrue(s.start_button.isEnabled())          # the toggle: "Stop sweep"
+        self.assertEqual(s.start_button.text(), "Stop sweep")
         confirmation = w.close_confirmation()
         self.assertEqual(confirmation.confirm_text, "Stop and Close")
         self.assertIn("lock-in ODMR sweep is running", " ".join(confirmation.facts))

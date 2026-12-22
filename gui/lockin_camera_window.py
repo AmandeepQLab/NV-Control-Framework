@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import colorsys
 import logging
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -127,6 +128,53 @@ PLACEHOLDER_LEVEL = 0.2        # the empty frame's grey (levels 0..1)
 NO_BURST_TEXT = "No burst yet"
 NO_READ_BACK_TEXT = "Nothing read back yet"
 
+# Who started the reference loop that is running (window.loop_owner; None
+# while it is off). An action (test burst, background, lock-in ODMR sweep)
+# starts the loop itself if it is off and stops it again when it ends; a
+# loop started with "Run reference" is the user's and is left running.
+LOOP_MANUAL = "manual"
+LOOP_BURST = "burst"
+LOOP_BACKGROUND = "background"
+LOOP_SWEEP = "sweep"
+LOOP_ACTIONS = (LOOP_BURST, LOOP_BACKGROUND, LOOP_SWEEP)
+LOOP_ACTION_TEXT = {LOOP_BURST: "the test burst", LOOP_BACKGROUND: "the background",
+                    LOOP_SWEEP: "the lock-in ODMR sweep"}
+# Wait after an action has started the loop, before its first burst: at
+# least LOOP_SETTLE_MIN_S and at least LOOP_SETTLE_PASSES passes of the
+# looped sequence (a quarter-period pass is N x P), so the camera sees a
+# steady reference (and start trigger) before it is configured.
+LOOP_SETTLE_MIN_S = 0.05
+LOOP_SETTLE_PASSES = 4
+
+# The reference state indicator next to "Run reference": state -> colour.
+REFERENCE_OFF = "off"
+REFERENCE_MANUAL = "manual"
+REFERENCE_ACTION = "action"
+REFERENCE_ERROR = "error"
+REFERENCE_STATE_COLORS = {REFERENCE_OFF: "#808080", REFERENCE_MANUAL: "#2e7d32",
+                          REFERENCE_ACTION: "#1565c0", REFERENCE_ERROR: "#c62828"}
+REFERENCE_STATE_TOOLTIP = (
+    "State of the Pulse Streamer reference loop.\n"
+    "Grey \"Reference: off\": no loop; the outputs are at their idle levels.\n"
+    "Green \"Reference: running (manual)\": started with \"Run reference\"; it runs until "
+    "you stop it, and bursts, backgrounds and sweeps leave it running as it is.\n"
+    "Blue \"Reference: running (sweep / burst / background)\": started by that action "
+    "because the reference was off; the action stops it again when it ends, fails or is "
+    "stopped.\n"
+    "Red \"Reference: error\": starting or stopping the loop failed, or another sequence "
+    "replaced it; the line says what happened.\n"
+    "While it runs, the line gives f_ref, the mode (normal, or quarter-period with the "
+    "start-trigger divider N and offset t_off) and whether the MW chop is on.")
+
+
+def loop_settle_s(pass_ns):
+    """Settle time (s) after starting a loop whose pass is *pass_ns* long."""
+    return max(LOOP_SETTLE_MIN_S, LOOP_SETTLE_PASSES * float(pass_ns) * 1e-9)
+
+
+class LoopStartError(RuntimeError):
+    """The reference loop could not be started (the message says why)."""
+
 
 def cyclic_colormap():
     """(pyqtgraph ColorMap, name) for phase images: matplotlib's cyclic
@@ -164,9 +212,13 @@ class BurstWorker(QObject):
     finished = pyqtSignal(object)
     failed = pyqtSignal(str)
 
-    def __init__(self, camera, settings, background=False, mw_chop=None, reference_loop=None):
+    def __init__(self, camera, settings, background=False, mw_chop=None, reference_loop=None,
+                 loop_settle_s=0.0, sleep=time.sleep):
         super().__init__()
         self.camera = camera
+        # Wait before configuring (the loop was just started for this burst).
+        self.loop_settle_s = loop_settle_s
+        self._sleep = sleep
         self.settings = settings
         self.background = background
         # The running Pulse Streamer pattern's record (or None), for metadata.
@@ -182,6 +234,8 @@ class BurstWorker(QObject):
 
     def run(self):
         try:
+            if self.loop_settle_s > 0:
+                self._sleep(self.loop_settle_s)
             result = self._background() if self.background else self._burst()
         except Exception as error:  # reported in the window, logged there
             LOGGER.debug("Test burst failed", exc_info=True)
@@ -298,6 +352,17 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.start_channel = (self.hardware.get("channels") or {}).get(START_TRIGGER_CHANNEL_NAME)
         # The running loop's pattern (framework/lockin_reference.ReferenceLoop), or None.
         self.reference_pattern = None
+        # Who started the running loop (LOOP_MANUAL, an action in
+        # LOOP_ACTIONS), None while off; the last start/stop failure, or None.
+        self.loop_owner = None
+        self.loop_error = None
+        # The action of the burst running now (LOOP_BURST / LOOP_BACKGROUND).
+        self._burst_action = None
+        # Waits after an action started the loop (tests replace it).
+        self.loop_sleep = time.sleep
+        # The reason the background was last reported stale (logged once
+        # per change).
+        self._stale_reason = None
         # Reference / input / recording trigger chosen before quarter-period
         # triggering forced them (restored when it is switched off).
         self._before_quarter = None
@@ -338,6 +403,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
         splitter = QSplitter()
+        # Left controls | right display. Only a drag moves it: nothing in the
+        # left column asks for more width when its text changes (long status
+        # lines wrap, style.WrappingLabel), so a run never widens it.
+        self.main_splitter = splitter
         outer.addWidget(splitter)
 
         # ---- left column: fixed top + scrolling controls ----
@@ -348,7 +417,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.burst_button.setMinimumHeight(36)
         self.burst_button.clicked.connect(self.start_burst)
         left_layout.addWidget(self.burst_button)
-        self.status_label = style.status_label(
+        self.status_label = style.wrapping_label(
             "Ready.", "What the window is doing, and the outcome of the last burst.")
         left_layout.addWidget(self.status_label)
         background_row = QHBoxLayout()
@@ -374,14 +443,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.clear_background_button.clicked.connect(self.clear_background)
         background_row.addWidget(self.clear_background_button)
         left_layout.addLayout(background_row)
-        self.background_label = style.muted(QLabel(NO_BACKGROUND_TEXT))
-        self.background_label.setWordWrap(True)
+        self.background_label = style.muted(style.wrapping_label(NO_BACKGROUND_TEXT))
         self.background_label.setToolTip(
             "The background in use: when it was taken and with which lock-in settings "
             "(LED modulation off for it, DC level as shown).")
         left_layout.addWidget(self.background_label)
-        self.background_warning = style.warning_style(QLabel())
-        self.background_warning.setWordWrap(True)
+        self.background_warning = style.warning_style(style.wrapping_label())
         self.background_warning.setToolTip(
             "A background applies only to bursts with the same reference, frequency, "
             "periods per frame, sensitivity and coupling (External: also input and "
@@ -425,9 +492,21 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "trigger (\"lockInStartTrigger\" -> FI3) runs too. "
             "Other outputs stay at their levels (magnet relays held, MW switch LOW). "
             "While it runs, ODMR and Zero Field refuse to start.")
+        self._loop_tooltip = self.reference_loop_button.toolTip()
         form.addRow(_tipped("Reference output:", self.reference_loop_button),
                     self.reference_loop_button)
-        self.loop_label = style.muted(QLabel("Pulse Streamer reference: off"))
+        state_row = QWidget()
+        state_layout = QHBoxLayout(state_row)
+        state_layout.setContentsMargins(0, 0, 0, 0)
+        self.reference_state_dot = QLabel("●")
+        self.reference_state_dot.setToolTip(REFERENCE_STATE_TOOLTIP)
+        state_layout.addWidget(self.reference_state_dot, 0, Qt.AlignmentFlag.AlignTop)
+        self.reference_state_label = style.wrapping_label("Reference: off",
+                                                          REFERENCE_STATE_TOOLTIP)
+        state_layout.addWidget(self.reference_state_label, 1)
+        form.addRow(state_row)
+        self.reference_state = REFERENCE_OFF
+        self.loop_label = style.muted(style.wrapping_label("Pulse Streamer reference: off"))
         self.loop_label.setToolTip("The reference the Pulse Streamer is looping, if any: "
                                    "exact frequency (1 / whole-ns period).")
         form.addRow(self.loop_label)
@@ -532,7 +611,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.led_offset_spin = style.double_spin(
             0.0, 100.0, 1, 20.0, " %", "DC offset, % of the LED's full range.")
         led.addRow(_tipped("Offset:", self.led_offset_spin), self.led_offset_spin)
-        self.expected_beat_label = style.muted(QLabel())
+        self.expected_beat_label = style.muted(style.wrapping_label())
         self.expected_beat_label.setToolTip("f_ref - f_LED with the frequencies set above.")
         led.addRow(self.expected_beat_label)
         self.led_section.set_summary_provider(self._led_summary)
@@ -571,8 +650,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             widget.valueChanged.connect(self._refresh_expected_beat)
         self.reference_combo.currentTextChanged.connect(self._update_controls)
         for widget in (self.frequency_spin, self.n_periods_spin, self.sensitivity_spin,
-                       self.deviation_spin, self.time_shift_spin):
+                       self.deviation_spin, self.time_shift_spin, self.frames_spin,
+                       self.start_divider_spin):
             widget.valueChanged.connect(self._update_background_ui)
+        # The MW chop holds the laser on during a burst (DC light).
+        self.mw_chop_check.toggled.connect(self._update_background_ui)
+        self.quarter_check.toggled.connect(self._update_background_ui)
         self.time_shift_spin.valueChanged.connect(self.external_section.refresh_summary)
         self.frequency_spin.valueChanged.connect(self._refresh_quarter_period)
         for combo in (self.coupling_combo, self.input_combo):
@@ -845,6 +928,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         if self.reference_loop_button.isChecked():
             running = self.mw_chop is not None and self.mw_chop.active
             text += "; reference + MW chop running" if running else "; reference running"
+            if self.loop_owner in LOOP_ACTIONS:
+                text += f" (for {LOOP_ACTION_TEXT[self.loop_owner]})"
+        elif self.reference_state == REFERENCE_ERROR:
+            text += "; reference error"
         return text
 
     def _build_mw_chop(self, form):
@@ -938,8 +1025,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             "with quarter-period triggering; locked while the reference runs.", step=1.0)
         body.addRow(_tipped("Start-trigger offset:", self.start_offset_spin),
                     self.start_offset_spin)
-        self.quarter_info_label = style.muted(QLabel())
-        self.quarter_info_label.setWordWrap(True)
+        self.quarter_info_label = style.muted(style.wrapping_label())
         self.quarter_info_label.setToolTip(
             "What the Pulse Streamer runs with these settings: P (a multiple of 4 ns) and "
             "the exact f_ref, the 4 x f_ref reference, the start trigger's period and "
@@ -1090,6 +1176,26 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         return bool(self.mw_chop is not None and self.mw_chop.active
                     and self.mw_chop.laser_channel is not None)
 
+    def laser_expected(self):
+        """The laser gate is held on during a burst with the current
+        settings: MW chop ticked (and possible) and a laser channel. A burst
+        starts the loop with the chop itself when it is off, so this does
+        not depend on whether the loop runs right now."""
+        if self.mw_chop is not None and self.mw_chop.active:
+            return self.laser_on_now()
+        if not self.mw_chop_check.isChecked() or self._mw_chop_unavailable() is not None:
+            return False
+        if not self.loop_possible():
+            return False
+        channels = self.hardware.get("channels") or {}
+        return channels.get(refmod.LASER_CHANNEL_NAME) is not None
+
+    def loop_possible(self):
+        """A Pulse Streamer and a "lockInReference" channel: the window can
+        loop the reference."""
+        return (self.pulse is not None and self.reference_channel is not None
+                and hasattr(self.pulse, "start_reference_loop"))
+
     def _apply_led_limits(self):
         """Clamp the LED spin boxes to the camera's node ranges (read at
         connect), so e.g. the amplitude can't go below the camera's 1 %."""
@@ -1183,6 +1289,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             # also with quarter-period triggering, whose reference output
             # runs at 4 x f_ref).
             settings = replace(settings, reference_frequency_hz=loop_reference_hz(loop))
+        elif settings.external and self.loop_possible():
+            # The f_ref the loop runs at once started (by "Run reference" or
+            # by the burst itself): the same whether or not it runs now, so
+            # stopping or starting the loop never makes a background stale.
+            settings = replace(settings, reference_frequency_hz=frequency_hz(
+                refmod.period_for(self.frequency_spin.value(), quarter.enabled)))
         return settings
 
     def reference_loop_record(self):
@@ -1207,6 +1319,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             # chop without sending anything.
             self.mw_chop = None
             self.reference_pattern = None
+            self.loop_owner = None
             self._set_loop_button(False)
             pulse_streamer_use.release(self.pulse, OWNER)
         if self.sweep_running():
@@ -1248,24 +1361,38 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         else:
             run_button.style_run_button(self.burst_button, run_button.IDLE,
                                         "Test burst", BURST_TOOLTIP[run_button.IDLE])
-        loop_possible = (self.pulse is not None and self.reference_channel is not None
-                         and hasattr(self.pulse, "start_reference_loop"))
+        loop_possible = self.loop_possible()
         loop_on = self.reference_loop_button.isChecked()
+        action_owned = self.loop_owner in LOOP_ACTIONS
         self.reference_loop_button.setEnabled(
-            loop_possible and (loop_on or (blocked is None and not running)))
+            loop_possible and not action_owned
+            and (loop_on or (blocked is None and not running)))
         if not loop_possible:
             self.reference_loop_button.setToolTip(
                 "Not available: needs a Pulse Streamer and a \"lockInReference\" entry in "
                 "pulseGenerator.channelNames/channelValues (setupInfo.json).")
+        elif action_owned:
+            self.reference_loop_button.setToolTip(
+                f"In use by {LOOP_ACTION_TEXT[self.loop_owner]}: it started the reference "
+                "because it was off, and stops it when it ends (also if it fails or is "
+                "stopped). " + self._loop_tooltip)
+        else:
+            self.reference_loop_button.setToolTip(self._loop_tooltip)
         sweeping = self.sweep_running()
         if sweeping:
             run_button.style_run_button(self.burst_button, run_button.BLOCKED,
                                         "Test burst", "Not available while the lock-in "
                                         "ODMR sweep runs.")
-        if (self.mw_chop is not None and running) or sweeping:
-            # The background burst switches the chop's MW switch off and on;
-            # the sweep needs the reference until it ends.
+        if loop_possible and not action_owned and loop_on and (running or sweeping):
+            # A burst or sweep runs on the user's reference (a background
+            # switches the chop's MW switch off and on): not stopped under
+            # it; it stays running afterwards.
             self.reference_loop_button.setEnabled(False)
+            what = (LOOP_ACTION_TEXT[LOOP_SWEEP] if sweeping
+                    else LOOP_ACTION_TEXT.get(self._burst_action, "the burst"))
+            self.reference_loop_button.setToolTip(
+                f"In use by {what}, which runs on your reference; it stays running "
+                "afterwards. " + self._loop_tooltip)
         running = running or sweeping
         self.frequency_spin.setEnabled(not loop_on and not running)
         chop_reason = self._mw_chop_unavailable()
@@ -1278,6 +1405,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         for widget in (self.mw_frequency_spin, self.mw_power_spin, self.mw_phase_combo):
             widget.setEnabled(chop_editable)
         self._update_quarter_controls(loop_on, running, sweeping)
+        self._update_reference_state()
         self.mw_chop_section.refresh_summary()
         self.lockin_section.refresh_summary()
         self.take_background_button.setEnabled(blocked is None and not running)
@@ -1327,6 +1455,47 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.loop_label.setText(self._loop_text())
         self._update_controls()
 
+    def loop_running(self):
+        """This window's reference loop runs (started manually or by an action)."""
+        return self.loop_owner is not None and bool(getattr(self.pulse, "loop", None))
+
+    def _reference_detail(self):
+        """f_ref, the mode and the MW chop of the running loop."""
+        pattern = self.reference_pattern
+        loop = getattr(self.pulse, "loop", None)
+        f_ref = (pattern.reference_hz if pattern is not None
+                 else loop_reference_hz(loop) if loop else None)
+        parts = ["?" if f_ref is None else f"f_ref {f_ref:.4f} Hz"]
+        if pattern is not None and pattern.quarter_period:
+            parts.append(f"quarter-period N {pattern.divider}, "
+                         f"t_off {pattern.offset_ns / 1000:g} µs")
+        else:
+            parts.append("normal")
+        chop_on = self.mw_chop is not None and self.mw_chop.active
+        parts.append("MW chop on" if chop_on else "MW chop off")
+        return ", ".join(parts)
+
+    def _update_reference_state(self):
+        """The indicator next to "Run reference" (dot colour and line)."""
+        if self.loop_running():
+            if self.loop_owner in LOOP_ACTIONS:
+                state = REFERENCE_ACTION
+                text = f"Reference: running ({self.loop_owner})"
+            else:
+                state = REFERENCE_MANUAL
+                text = "Reference: running (manual)"
+            text += f" — {self._reference_detail()}"
+        elif self.loop_error:
+            state = REFERENCE_ERROR
+            text = f"Reference: error — {self.loop_error}"
+        else:
+            state = REFERENCE_OFF
+            text = "Reference: off"
+        self.reference_state = state
+        self.reference_state_dot.setStyleSheet(
+            f"color: {REFERENCE_STATE_COLORS[state]}; font-size: 14px;")
+        self.reference_state_label.setText(text)
+
     def _loop_text(self):
         loop = getattr(self.pulse, "loop", None)
         if not loop:
@@ -1352,28 +1521,20 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         else:
             self.stop_reference()
 
-    def start_reference(self):
-        """Loop the reference square wave on the lock-in reference channel."""
-        blocked = self._blocked_reason()
-        if blocked and self.camera is not None:
-            QMessageBox.warning(self, "Reference not started", blocked)
-            self._set_loop_button(False)
-            return False
+    def _start_loop(self, owner):
+        """Start the reference loop (MW chop as ticked, quarter-period
+        triggering as set) for *owner* (LOOP_MANUAL or an action). Returns
+        the status text; LoopStartError (nothing left running) if it can't."""
         chop_settings = self.mw_chop_settings()
         if chop_settings.enabled:
             problem = self._mw_chop_unavailable() or chop.settings_problem(chop_settings)
             if problem:
-                QMessageBox.critical(self, "Reference not started", f"MW chop: {problem}")
-                self._set_loop_button(False)
-                return False
+                raise LoopStartError(f"MW chop: {problem}")
         quarter = self.quarter_settings()
         if quarter.enabled:
             problem = self.quarter_period_unavailable() or self._quarter_problem()
             if problem:
-                QMessageBox.critical(self, "Reference not started",
-                                     f"Quarter-period triggering: {problem}")
-                self._set_loop_button(False)
-                return False
+                raise LoopStartError(f"Quarter-period triggering: {problem}")
         try:
             period = refmod.period_for(self.frequency_spin.value(), quarter.enabled)
             pulse_streamer_use.claim(self.pulse, OWNER)
@@ -1396,45 +1557,111 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 self.reference_pattern = refmod.build_reference_loop(
                     reference_period_ns(actual), self.reference_channel)
         except Exception as error:
-            LOGGER.error("Starting the lock-in reference failed: %r", error)
+            LOGGER.error("Starting the lock-in reference (%s) failed: %r", owner, error)
             self.mw_chop = None
             self.reference_pattern = None
-            if not self.burst_running():
+            self.loop_owner = None
+            self.loop_error = f"start failed: {error}"
+            if not self.busy():
                 pulse_streamer_use.release(self.pulse, OWNER)
-            QMessageBox.critical(self, "Reference not started", str(error))
             self._set_loop_button(False)
-            return False
+            raise LoopStartError(str(error)) from error
+        self.loop_owner = owner
+        self.loop_error = None
         text = f"Reference running: {actual:.4f} Hz on ch{self.reference_channel}"
         if quarter.enabled:
             text = f"Reference running: {self.reference_pattern.text()}"
         if self.mw_chop is not None:
             text += f", MW chop {chop_settings.text()}, RF on"
-        self.status_label.setText(text + ".")
+        LOGGER.info("Lock-in reference started (%s): %s", owner if owner == LOOP_MANUAL
+                    else f"for {LOOP_ACTION_TEXT[owner]}", self._reference_detail())
         self._set_loop_button(True)
-        return True
+        return text
 
-    def stop_reference(self):
-        """Stop the loop: outputs back to their persistent levels (MW switch
-        and laser gate LOW); with MW chop also the SG386 RF off."""
-        text = "Reference stopped."
+    def _stop_loop(self):
+        """Stop the loop (outputs back to their idle levels; with MW chop
+        RF off). Returns the problems (empty if none)."""
+        owner = self.loop_owner
+        problems = []
         if self.mw_chop is not None:
             mw, self.mw_chop = self.mw_chop, None
-            problems = mw.stop()
-            if problems:
-                QMessageBox.critical(self, "Reference not stopped cleanly", "\n".join(problems))
-            text = "Reference and MW chop stopped: RF off, MW switch off."
+            problems = list(mw.stop() or [])
         else:
             try:
                 if getattr(self.pulse, "loop", None):
                     self.pulse.stop_loop()
             except Exception as error:
                 LOGGER.error("Stopping the lock-in reference failed: %r", error)
-                QMessageBox.critical(self, "Reference not stopped", str(error))
+                problems = [str(error)]
         self.reference_pattern = None
-        if not self.burst_running():
+        self.loop_owner = None
+        self.loop_error = f"stop failed: {'; '.join(problems)}" if problems else None
+        if owner is not None:
+            LOGGER.info("Lock-in reference stopped (%s)%s",
+                        owner if owner == LOOP_MANUAL else f"started for "
+                        f"{LOOP_ACTION_TEXT.get(owner, owner)}",
+                        f": problems {problems}" if problems else "")
+        if not self.busy():
             pulse_streamer_use.release(self.pulse, OWNER)
-        self.status_label.setText(text)
         self._set_loop_button(False)
+        return problems
+
+    def start_reference(self):
+        """"Run reference": loop the reference square wave (with the MW chop
+        if ticked) until the user stops it."""
+        blocked = self._blocked_reason()
+        if blocked and self.camera is not None:
+            QMessageBox.warning(self, "Reference not started", blocked)
+            self._set_loop_button(False)
+            return False
+        if self.loop_running():
+            self._set_loop_button(True)
+            return True
+        try:
+            text = self._start_loop(LOOP_MANUAL)
+        except LoopStartError as error:
+            QMessageBox.critical(self, "Reference not started", str(error))
+            self._set_loop_button(False)
+            return False
+        self.status_label.setText(text + ".")
+        return True
+
+    def stop_reference(self):
+        """Stop the loop: outputs back to their persistent levels (MW switch
+        and laser gate LOW); with MW chop also the SG386 RF off."""
+        chop_was_on = self.mw_chop is not None
+        problems = self._stop_loop()
+        if problems:
+            QMessageBox.critical(self, "Reference not stopped cleanly", "\n".join(problems))
+        self.status_label.setText("Reference and MW chop stopped: RF off, MW switch off."
+                                  if chop_was_on else "Reference stopped.")
+
+    def acquire_loop(self, action, settings, force=False):
+        """Before *action* (LOOP_BURST, LOOP_BACKGROUND, LOOP_SWEEP): start
+        the loop if it is off and needed (External reference or MW chop
+        ticked; *force*: always). Returns the settle time to wait before the
+        first burst (s; 0 if the loop was already running or is not used).
+        A loop that runs already (the user's) is left as it is.
+        LoopStartError if it can't be started."""
+        if self.loop_running() or not self.loop_possible():
+            return 0.0
+        if not (force or settings.external or self.mw_chop_check.isChecked()):
+            return 0.0
+        self._start_loop(action)
+        loop = getattr(self.pulse, "loop", None) or {}
+        return loop_settle_s(loop.get("period_ns", 0))
+
+    def release_loop(self, action):
+        """After *action* (finished, failed or stopped): stop the loop if
+        the action started it. Returns a short status text ("" if nothing
+        was done)."""
+        if self.loop_owner != action:
+            return ""
+        chop_was_on = self.mw_chop is not None
+        problems = self._stop_loop()
+        if problems:
+            return f"reference NOT stopped cleanly ({'; '.join(problems)})"
+        return "reference stopped, RF off" if chop_was_on else "reference stopped"
 
     def _check_loop(self):
         """The loop can end without this window (a sequence streamed by
@@ -1449,7 +1676,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 self.mw_chop.abandon_rf_off()
                 self.mw_chop = None
             self.reference_pattern = None
-            if not self.burst_running():
+            self.loop_owner = None
+            self.loop_error = "the loop ended (replaced by another sequence)"
+            if not self.busy():
                 pulse_streamer_use.release(self.pulse, OWNER)
             self.status_label.setText("Reference loop ended (replaced by another sequence).")
             self._set_loop_button(False)
@@ -1490,9 +1719,24 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         except pulse_streamer_use.PulseStreamerBusy as error:
             QMessageBox.warning(self, f"{what} not started", str(error))
             return False
+        action = LOOP_BACKGROUND if background else LOOP_BURST
+        try:
+            # Starts the reference (MW chop as ticked) if it is off; a
+            # running one (the user's) is left as it is.
+            settle_s = self.acquire_loop(action, settings)
+        except LoopStartError as error:
+            if not self.loop_running():
+                pulse_streamer_use.release(self.pulse, OWNER)
+            QMessageBox.critical(self, f"{what} not started",
+                                 f"The reference could not be started: {error}")
+            return False
+        if settle_s:
+            settings = self.get_settings()      # the exact looped frequency
+        self._burst_action = action
         note = ""
         if settings.external and not getattr(self.pulse, "loop", None):
-            note = (f" No reference is running from this window: the camera waits for a "
+            note = (f" No reference is running from this window (no Pulse Streamer "
+                    f"reference channel): the camera waits for a "
                     f"signal on {settings.reference_input} (timeout "
                     f"{settings.fetch_timeout_s:g} s).")
         if self.mw_chop is not None and not settings.external:
@@ -1507,9 +1751,18 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.status_label.setText(
                 f"Configuring and taking {settings.burst_frames} frames…{note}")
         self._thread = QThread()
+        if settle_s:
+            note = (f" Reference started for it (settling {settle_s * 1000:.0f} ms); "
+                    f"stopped again afterwards.{note}")
+            if background:
+                self.status_label.setText(self.status_label.text() + note)
+            else:
+                self.status_label.setText(
+                    f"Configuring and taking {settings.burst_frames} frames…{note}")
         self._worker = BurstWorker(self.camera, settings, background=background,
                                    mw_chop=self.mw_chop,
-                                   reference_loop=self.reference_loop_record())
+                                   reference_loop=self.reference_loop_record(),
+                                   loop_settle_s=settle_s, sleep=self.loop_sleep)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.finished.connect(self._on_burst_finished)
@@ -1583,8 +1836,15 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         thread = self._thread
         self._thread = None
         self._worker = None
+        action, self._burst_action = self._burst_action, None
         if thread is not None:
             thread.deleteLater()
+        if action is not None:
+            stopped = self.release_loop(action)
+            if stopped:
+                self.status_label.setText(
+                    f"{self.status_label.text().rstrip()} ({stopped[0].upper()}{stopped[1:]}: "
+                    f"it was started for {LOOP_ACTION_TEXT[action]}.)")
         if not self.reference_loop_button.isChecked():
             pulse_streamer_use.release(self.pulse, OWNER)
         self._update_controls()
@@ -1830,7 +2090,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         if self.background is None:
             return "No background: take one with \"Take background\"."
         if laser is None:
-            laser = self.laser_on_now()
+            laser = self.laser_expected()
         differ = bgmod.mismatch(self.background.settings,
                                 self.get_settings() if settings is None else settings,
                                 background_laser=self.background.laser_on, laser=laser)
@@ -1877,8 +2137,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                 f"⚠ The background contains a residual LED modulation of "
                 f"{bg.residual_modulation_percent:g} % (ModulationMode could not be "
                 "switched off; the camera's minimum amplitude was used).")
+        current = self.background_problem() if bg is not None else None
+        if current != self._stale_reason:
+            if current:
+                LOGGER.info("Lock-in background marked stale: %s", current)
+            elif self._stale_reason and bg is not None:
+                LOGGER.info("Lock-in background valid again for the current settings")
+            self._stale_reason = current
         if bg is not None:
-            current = self.background_problem()
             if current:
                 warnings.append(f"⚠ {current}")
             if self.last_result:

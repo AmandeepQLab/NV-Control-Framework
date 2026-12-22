@@ -19,7 +19,9 @@ during the burst (the LED test beat) averages towards zero.
 
 A background is only valid for bursts taken with the same lock-in settings
 (the fixed pattern and the signal scale depend on them): reference source,
-frequency, periods per frame, sensitivity and coupling, and with an
+frequency, periods per frame, sensitivity, coupling and frames per burst,
+quarter-period triggering on/off and its start-trigger divider N, the
+reference time shift, and with an
 External reference also the input and the expected deviation (which sets
 the exposure per quarter period); and with the same LED DC level (LED on
 or off, and its Offset), since the offset depends on the DC light. The
@@ -58,6 +60,7 @@ COMPARED_FIELDS = (
     ("n_periods", "periods/frame"),
     ("sensitivity", "sensitivity"),
     ("coupling", "coupling"),
+    ("burst_frames", "frames"),
 )
 # ... and in addition when the reference is External.
 COMPARED_EXTERNAL_FIELDS = (
@@ -84,6 +87,14 @@ def quarter_period_on(settings):
     """Quarter-period triggering on (False for settings saved before it
     existed)."""
     return bool((_settings_dict(settings).get("quarter_period") or {}).get("enabled"))
+
+
+def start_trigger_divider(settings):
+    """The start-trigger divider N with quarter-period triggering on, else
+    None."""
+    if not quarter_period_on(settings):
+        return None
+    return (_settings_dict(settings).get("quarter_period") or {}).get("divider")
 
 
 def time_shift_us(settings):
@@ -137,6 +148,8 @@ def mismatch(background_settings, settings, background_laser=None, laser=None):
     # reference; the time shift moves the demodulation window).
     if quarter_period_on(bg) != quarter_period_on(now):
         differ.append("quarter-period triggering")
+    elif not _same(start_trigger_divider(bg), start_trigger_divider(now)):
+        differ.append("start-trigger divider N")
     if not _same(time_shift_us(bg), time_shift_us(now)):
         differ.append("reference time shift")
     if not _same(led_dc_level(bg), led_dc_level(now)):
