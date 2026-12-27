@@ -347,8 +347,9 @@ class WindowTests(unittest.TestCase):
 
         def sleep(_seconds):
             calls.append(_seconds)
-            # 2 background settles, then one per point: stop during point 3
-            if len(calls) == 5:
+            # One per point (the background's waits are loop settles, on
+            # loop_sleep): stop during point 3.
+            if len(calls) == 3:
                 s.worker.request_stop()
         s.sleep = sleep
         s = self._run()

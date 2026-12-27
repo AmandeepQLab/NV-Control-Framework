@@ -59,6 +59,7 @@ from hardware.lockin_camera.settings import (
     triggering_text,
     validate,
     validate_led,
+    is_invalid_handle,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -169,6 +170,12 @@ class HeliCamC4:
         self.led_state = {}
         self.close_problems = []
         self.closed = False
+        # Set when the GenTL handle became invalid (is_invalid_handle()); the
+        # next device call releases and reopens the camera first
+        # (_recover_if_needed()). reconnects counts the reopens.
+        self.needs_reconnect = None       # the error text, or None
+        self.reconnects = 0
+        self._settings_to_restore = None
 
     # ---------------------------------------------------------------
     # connection
@@ -225,6 +232,42 @@ class HeliCamC4:
                 raise
             self.closed = False
             LOGGER.debug("Connected: %s", self.identity)
+
+    def _recover_if_needed(self):
+        """Release and reopen the camera if its handle became invalid (see
+        needs_reconnect). Returns the settings that were configured before
+        (to be written again), or None if nothing was done. A failed reopen
+        raises LockInCameraError and is tried again at the next call."""
+        if not self.needs_reconnect:
+            return None
+        reason = self.needs_reconnect
+        # Kept across a failed attempt (settings is cleared by the first).
+        previous = self.settings if self.settings is not None else self._settings_to_restore
+        self._settings_to_restore = previous
+        LOGGER.warning("Lock-in camera: releasing and reconnecting (handle invalid after: %s)",
+                       reason)
+        self._release_quietly()
+        self.settings = None
+        self.read_back = {}
+        try:
+            self.connect()
+        except Exception as error:
+            LOGGER.error("Lock-in camera reconnect failed: %r", error)
+            raise LockInCameraError(
+                f"The lock-in camera's connection was lost ({reason}) and reconnecting "
+                f"failed: {error}. Check its network link (power-cycle it if needed); the "
+                "next action tries again.") from error
+        self.needs_reconnect = None
+        self._settings_to_restore = None
+        self.reconnects += 1
+        LOGGER.warning("Lock-in camera reconnected (%d since start): %s", self.reconnects,
+                       self.identity_text())
+        return previous
+
+    def _mark_invalid_handle(self, error, when):
+        self.needs_reconnect = f"{when}: {error!r}"
+        LOGGER.error("Lock-in camera handle invalid (%s: %r): the camera will be released "
+                     "and reconnected before the next action", when, error)
 
     def _select_device(self, infos):
         if not infos:
@@ -289,6 +332,7 @@ class HeliCamC4:
         validate(settings)
         validate_led(settings.led, self.led_limits)
         with self._lock:
+            self._recover_if_needed()
             nm = self._node_map()
             writes = []
 
@@ -510,6 +554,7 @@ class HeliCamC4:
 
     def read_temperatures(self):
         with self._lock:
+            self._recover_if_needed()
             return self._temperatures(self._node_map())
 
     # ---------------------------------------------------------------
@@ -642,10 +687,12 @@ class HeliCamC4:
         """Write the LED generator (see _apply_led); returns led_state."""
         validate_led(led, self.led_limits)
         with self._lock:
+            self._recover_if_needed()
             return self._apply_led(self._node_map(), led)
 
     def led_off(self):
         with self._lock:
+            self._recover_if_needed()
             return self._led_off(self._node_map())
 
     # ---------------------------------------------------------------
@@ -659,6 +706,11 @@ class HeliCamC4:
         the configured fetch timeout); in External mode the message asks
         whether the reference is present."""
         with self._lock:
+            previous = self._recover_if_needed()
+            if previous is not None:
+                # Reopened after an invalid handle: write the same settings
+                # again before the burst.
+                self.configure(previous, context="again after reconnecting")
             settings = self.settings
             if settings is None:
                 raise LockInCameraError("Configure the lock-in camera before a burst")
@@ -666,7 +718,12 @@ class HeliCamC4:
             nm = self._node_map()
             frames = int(nm.AcquisitionBurstFrameCount.value)
             shape = (frames, int(nm.Height.value), int(nm.Width.value))
-            self._camera.start()
+            try:
+                self._camera.start()
+            except Exception as error:
+                if is_invalid_handle(error):
+                    self._mark_invalid_handle(error, "burst start")
+                raise
             self._acquiring = True
             started = time.perf_counter()
             try:
@@ -683,12 +740,16 @@ class HeliCamC4:
                         message = no_reference_message(settings, timeout_s)
                         LOGGER.warning("Lock-in burst: %s", message)
                         raise LockInTimeout(message) from error
+                    if is_invalid_handle(error):
+                        self._mark_invalid_handle(error, "burst fetch")
                     raise
             finally:
                 try:
                     self._camera.stop()
                 except Exception as error:
                     LOGGER.error("Lock-in camera stop after a burst failed: %r", error)
+                    if is_invalid_handle(error):
+                        self._mark_invalid_handle(error, "stop after a burst")
                 self._acquiring = False
             elapsed = time.perf_counter() - started
             if part_info is None:

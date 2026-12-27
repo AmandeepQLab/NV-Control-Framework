@@ -73,6 +73,7 @@ from hardware.lockin_camera.settings import (
     LedSettings,
     LockInCameraError,
     LockInSettings,
+    is_invalid_handle,
     LockInTimeout,
     LED_NODES,
     NodeLimits,
@@ -107,6 +108,10 @@ SIM_LED_LIMITS = {
     "frequency_hz": NodeLimits(1.0, 135_000.0),
 }
 _NODE_FIELDS = {node: name for name, node in LED_NODES.items()}
+
+
+class InvalidHandleException(Exception):
+    """Stands in for genicam's InvalidHandleException (fault injection)."""
 
 
 class SimLockInCamera:
@@ -145,6 +150,15 @@ class SimLockInCamera:
         self.led_limits = dict(SIM_LED_LIMITS)
         self.led_state = {}
         self.led_writes = []
+        # Fault injection for tests (the rig, 2026-12-27): the next burst
+        # times out (timeout_next_burst), and/or the stop after it fails with
+        # an invalid GenTL handle (invalid_handle_on_stop). As the driver,
+        # needs_reconnect then makes the next device call reconnect first.
+        self.timeout_next_burst = False
+        self.invalid_handle_on_stop = False
+        self.needs_reconnect = None
+        self.reconnects = 0
+        self._settings_to_restore = None
         self.modulation_mode_writable = bool(modulation_mode_writable)
         # LED generator node values.
         self.led_nodes = {
@@ -179,10 +193,47 @@ class SimLockInCamera:
         if not self._connected:
             raise LockInCameraError("Lock-in camera is not connected")
 
+    def _recover_if_needed(self):
+        """As HeliCamC4._recover_if_needed(): reopen after an invalid handle;
+        returns the settings configured before, or None."""
+        if not self.needs_reconnect:
+            return None
+        reason = self.needs_reconnect
+        # Kept across a failed attempt (settings is cleared by the first).
+        previous = self.settings if self.settings is not None else self._settings_to_restore
+        self._settings_to_restore = previous
+        LOGGER.warning("Lock-in camera: releasing and reconnecting (handle invalid after: %s)",
+                       reason)
+        self._connected = False
+        self.settings = None
+        self.read_back = {}
+        self.connect()
+        self.needs_reconnect = None
+        self._settings_to_restore = None
+        self.reconnects += 1
+        LOGGER.warning("Lock-in camera reconnected (%d since start): %s", self.reconnects,
+                       self.identity_text())
+        return previous
+
+    def _stop_after_burst(self):
+        """The driver's camera.stop() in acquire_burst()'s finally."""
+        if not self.invalid_handle_on_stop:
+            return
+        self.invalid_handle_on_stop = False
+        error = InvalidHandleException(
+            "GenTL exception: Given handle does not support the operation. (Message from "
+            "the source: WriteRemoteMemory failed! Error!) (ID: -1006)")
+        LOGGER.error("Lock-in camera stop after a burst failed: %r", error)
+        if is_invalid_handle(error):
+            self.needs_reconnect = f"stop after a burst: {error!r}"
+            LOGGER.error("Lock-in camera handle invalid (stop after a burst: %r): the camera "
+                         "will be released and reconnected before the next action", error)
+
     def configure(self, settings: LockInSettings, context=None) -> dict:
         validate(settings)
         validate_led(settings.led, self.led_limits)
         with self._lock:
+            self._recover_if_needed()
             self._check()
             self.settings = settings
             self._apply_led(settings.led)
@@ -297,11 +348,13 @@ class SimLockInCamera:
     def set_led(self, led: LedSettings):
         validate_led(led, self.led_limits)
         with self._lock:
+            self._recover_if_needed()
             self._check()
             return self._apply_led(led)
 
     def led_off(self):
         with self._lock:
+            self._recover_if_needed()
             self.led = LedSettings(enabled=False)
             self._led_generator_off()
             return True
@@ -389,12 +442,27 @@ class SimLockInCamera:
 
     def acquire_burst(self, timeout_s=None) -> LockInBurst:
         with self._lock:
+            previous = self._recover_if_needed()
+            if previous is not None:
+                self.configure(previous, context="again after reconnecting")
             self._check()
+            try:
+                return self._acquire_burst(timeout_s)
+            finally:
+                self._stop_after_burst()
+
+    def _acquire_burst(self, timeout_s=None) -> LockInBurst:
+        with self._lock:
             settings = self.settings
             if settings is None:
                 raise LockInCameraError("Configure the lock-in camera before a burst")
             timeout_s = float(timeout_s or settings.fetch_timeout_s)
             started = time.perf_counter()
+            if self.timeout_next_burst:
+                self.timeout_next_burst = False
+                message = no_reference_message(settings, timeout_s)
+                LOGGER.warning("Lock-in burst: %s", message)
+                raise LockInTimeout(message)
             if settings.external:
                 f_ref = self._external_reference_hz()
                 if f_ref is None:

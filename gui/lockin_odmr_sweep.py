@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from framework import lockin_background as bgmod
 from framework import lockin_odmr as lo
+from framework import lockin_reference as refmod
 from framework import fm_modulation as fmmod
 from framework import mw_chop as chop
 from gui import style
@@ -98,6 +99,13 @@ def _tipped(text, field):
     return label
 
 
+def background_gate_text(background):
+    """How the modulation was held off for an in-sweep background."""
+    if getattr(background, "method", None) in (bgmod.METHOD_FM_OFF, bgmod.METHOD_FM_BOTH):
+        return "FM: A0 0 V, MW on"
+    return "MW switch held off"
+
+
 class SweepWorker(QObject):
     """The sweep, off the GUI thread. Emits each background and point; the
     window stores them (lockin_odmr.SweepData) on the GUI thread."""
@@ -132,17 +140,32 @@ class SweepWorker(QObject):
         if self.sweep.settle_ms > 0:
             self._sleep(self.sweep.settle_ms / 1000.0)
 
+    def _after_loop_change(self, what):
+        """Wait after a gate change re-streamed the loop, as after a loop
+        start (refmod.loop_settle_s(): at least 50 ms and 4 passes), and at
+        least the sweep's settle, so the camera sees a steady reference and
+        start trigger again before its next burst."""
+        wait = max(refmod.loop_settle_s(self.mw_chop.pass_ns), self.sweep.settle_ms / 1000.0)
+        LOGGER.debug("Lock-in ODMR sweep: %s; waiting %.0f ms before the next burst",
+                     what, wait * 1000)
+        self._loop_sleep(wait)
+
     def _background(self):
-        """One burst with the MW switch held off (reference and laser still
-        running); the chop is restored also if the burst fails."""
+        """One burst with the modulation held off (chop: MW switch LOW; FM:
+        A0 at 0 V, MW on), reference and laser still running. Order: gate
+        off, settle, burst (acquire_burst() returns after the camera has
+        stopped), then the modulation restored (also if the burst failed)
+        and settle again before the next burst. The Pulse Streamer can't
+        change one level of a running sequence, so each gate change
+        re-streams the loop (a restart of the pattern)."""
         self.mw_chop.gate_off()
         try:
-            self._settle()
+            self._after_loop_change("modulation held off for the background")
             record = self.mw_chop.record()
             burst = self.camera.acquire_burst(self.settings.fetch_timeout_s)
         finally:
             self.mw_chop.gate_on()
-        self._settle()
+            self._after_loop_change("modulation restored after the background")
         method = bgmod.METHOD_FM_OFF if self.mw_chop.fm else bgmod.METHOD_MW_CHOP_OFF
         return bgmod.background_from(burst.i, burst.q, self.settings,
                                      read_back=dict(getattr(self.camera, "read_back", None) or {}),
@@ -291,8 +314,8 @@ class LockInOdmrSweep(QObject):
         form.addRow(_tipped("Settle:", self.settle_spin), self.settle_spin)
         self.background_every_spin = style.int_spin(
             0, 100000, defaults.background_every, "",
-            "Take a background (one burst with the MW switch held off, reference still "
-            "running) before every N-th point, counted over the whole run. 0: only one, "
+            "Take a background (one burst with the modulation held off: MW switch LOW in "
+            "chop mode, A0 at 0 V with the MW on in FM mode; reference still running) before every N-th point, counted over the whole run. 0: only one, "
             "before the first point. Each point is subtracted with the latest background.")
         form.addRow(_tipped("Background every:", self.background_every_spin),
                     self.background_every_spin)
@@ -509,7 +532,8 @@ class LockInOdmrSweep(QObject):
     BUTTON_IDLE = (run_button.IDLE, "Start sweep",
                    "Start the lock-in ODMR sweep: starts the reference with the MW chop if "
                    "it is off (External reference; stopped again when the sweep ends), "
-                   "takes a background with the MW switch held off, then one burst per "
+                   "takes a background with the modulation held off (chop: MW switch LOW; FM: "
+                   "A0 0 V), then one burst per "
                    "frequency. A reference you started yourself is used and left running.")
     BUTTON_RUNNING = (run_button.RUNNING, "Stop sweep",
                       "Stop the sweep after the current burst. The points measured so far "
@@ -688,7 +712,8 @@ class LockInOdmrSweep(QObject):
     def _on_background(self, background):
         index = self.data.add_background(background)
         self._count_burst()
-        LOGGER.info("Lock-in ODMR sweep: background %d taken (MW switch held off)", index + 1)
+        LOGGER.info("Lock-in ODMR sweep: background %d taken (%s)", index + 1,
+                    background_gate_text(background))
         self.window.status_label.setText(f"Sweep: background {index + 1} taken.")
 
     def _on_point(self, result):
@@ -750,6 +775,9 @@ class LockInOdmrSweep(QObject):
             saved = f" Saved: {paths[0]}." if paths else " NOT saved (see the log)."
         text = (f"Lock-in ODMR sweep {outcome} in {lo.duration_text(summary.get('duration_s'))};"
                 f" {restored}.{saved}")
+        if getattr(self.window.camera, "needs_reconnect", None):
+            text += (" The lock-in camera's connection was lost; it is released and "
+                     "reconnected automatically at the next burst, background or sweep.")
         LOGGER.info("%s", text)
         self.window.status_label.setText(text)
         self.refresh()

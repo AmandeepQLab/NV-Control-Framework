@@ -178,7 +178,9 @@ class ActionLoopTests(_WindowCase):
         self.assert_state(lcw.REFERENCE_ACTION, "running (sweep)")
         self.assertIn("In use by the lock-in ODMR sweep", w.reference_loop_button.toolTip())
         self._done()
-        self.assertEqual(self.settles, [(0.05, True, lcw.LOOP_SWEEP)])
+        # The loop start, then after the background's gate off and gate on
+        # (each re-streams the loop; the same settle as a loop start).
+        self.assertEqual(self.settles, [(0.05, True, lcw.LOOP_SWEEP)] * 3)
         self.assertIn("reference stopped, RF off", w.status_label.text())
         self.assert_off()
 

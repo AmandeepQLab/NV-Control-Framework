@@ -113,6 +113,21 @@ def quarter_period_unavailable(channel_map):
     return None
 
 
+# Wait after a loop was (re)started, before the next burst: at least
+# LOOP_SETTLE_MIN_S and at least LOOP_SETTLE_PASSES passes of the looped
+# sequence (a quarter-period pass is N x P), so the camera sees a steady
+# reference (and start trigger) again. Used when an action starts the loop
+# and after every gate change (MwChop.gate_off()/gate_on()), which re-streams
+# it.
+LOOP_SETTLE_MIN_S = 0.05
+LOOP_SETTLE_PASSES = 4
+
+
+def loop_settle_s(pass_ns):
+    """Settle time (s) after starting a loop whose pass is *pass_ns* long."""
+    return max(LOOP_SETTLE_MIN_S, LOOP_SETTLE_PASSES * float(pass_ns or 0) * 1e-9)
+
+
 @dataclass(frozen=True)
 class ReferenceLoop:
     """One loop pass: what start_loop() needs, and its description."""

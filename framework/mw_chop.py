@@ -299,6 +299,11 @@ class MwChop:
     def fm(self):
         return self.settings.fm
 
+    @property
+    def pass_ns(self):
+        """Length of one looped pass (P, or N x P with quarter-period)."""
+        return self.pattern().length_ns
+
     def windows(self, mw_on=True):
         return self.pattern(mw_on).windows
 

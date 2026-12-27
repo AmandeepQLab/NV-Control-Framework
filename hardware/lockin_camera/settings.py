@@ -112,6 +112,16 @@ class LockInTimeout(LockInCameraError):
     """No burst arrived within the fetch timeout."""
 
 
+def is_invalid_handle(error):
+    """The GenTL handle to the camera is no longer valid (rig 2026-12-27:
+    InvalidHandleException "WriteRemoteMemory failed", ID -1006, on the stop
+    after a burst that timed out mid-sweep): nothing more can be written to
+    the device until it is released and opened again."""
+    text = f"{type(error).__name__} {error}"
+    return ("invalidhandle" in type(error).__name__.lower()
+            or "WriteRemoteMemory failed" in text or "(ID: -1006)" in text)
+
+
 @dataclass(frozen=True)
 class LedSettings:
     """The Heliotis LED test module, driven by the camera's own signal

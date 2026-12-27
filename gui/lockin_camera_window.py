@@ -146,12 +146,11 @@ LOOP_SWEEP = "sweep"
 LOOP_ACTIONS = (LOOP_BURST, LOOP_BACKGROUND, LOOP_SWEEP)
 LOOP_ACTION_TEXT = {LOOP_BURST: "the test burst", LOOP_BACKGROUND: "the background",
                     LOOP_SWEEP: "the lock-in ODMR sweep"}
-# Wait after an action has started the loop, before its first burst: at
-# least LOOP_SETTLE_MIN_S and at least LOOP_SETTLE_PASSES passes of the
-# looped sequence (a quarter-period pass is N x P), so the camera sees a
-# steady reference (and start trigger) before it is configured.
-LOOP_SETTLE_MIN_S = 0.05
-LOOP_SETTLE_PASSES = 4
+# Wait after an action has started the loop, before its first burst (see
+# framework/lockin_reference.loop_settle_s()).
+LOOP_SETTLE_MIN_S = refmod.LOOP_SETTLE_MIN_S
+LOOP_SETTLE_PASSES = refmod.LOOP_SETTLE_PASSES
+loop_settle_s = refmod.loop_settle_s
 
 # The reference state indicator next to "Run reference": state -> colour.
 REFERENCE_OFF = "off"
@@ -172,11 +171,6 @@ REFERENCE_STATE_TOOLTIP = (
     "replaced it; the line says what happened.\n"
     "While it runs, the line gives f_ref, the mode (normal, or quarter-period with the "
     "start-trigger divider N and offset t_off) and whether the MW chop is on.")
-
-
-def loop_settle_s(pass_ns):
-    """Settle time (s) after starting a loop whose pass is *pass_ns* long."""
-    return max(LOOP_SETTLE_MIN_S, LOOP_SETTLE_PASSES * float(pass_ns) * 1e-9)
 
 
 class LoopStartError(RuntimeError):
