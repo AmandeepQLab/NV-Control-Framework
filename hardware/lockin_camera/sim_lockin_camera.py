@@ -38,6 +38,13 @@ Camera window, not the camera's physics):
   10 periods per frame (scaled like the LED), times a Gaussian spot
   (SIM_NV_SPOT_FLOOR at the edges), so a ROI changes the result. Not a
   physical model: enough to test the lock-in ODMR sweep and its fit.
+- The NV response to the FM lock-in (framework/fm_modulation.py): while the
+  loop drives an analog output (A0 -> MOD IN) with +V in the first half
+  period and -V in the second, the "MW" channel is held on and the SG386
+  runs external FM (fm_active(): MODL 1, TYPE FM, MFNC external) with RF
+  on, the carrier is f + FDEV x V in each half, and the time-mean I/Q move
+  by -(D(f1) - D(f2)) along SIM_NV_PHASE_DEG (a dispersive curve, zero at
+  SIM_NV_F0_HZ). A0 at 0 V (background) gives nothing.
 - The buffer layout of the real camera: a burst is built as 2 x N Mono16
   parts (raw = 4 x the 10-bit value), all I frames then all Q frames, each
   with its chunk metadata (channel, frame number), and assembled by the
@@ -344,7 +351,34 @@ class SimLockInCamera:
         except Exception:
             return None
         windows = loop.get("windows", {}).get(channel) or [(0, 0)]
+        if sum(d for _s, d in windows) >= loop["period_ns"]:
+            return None    # held on for the whole pass (FM mode): no chop
         return 0 if windows[0][0] == 0 else 180
+
+    def _fm_frequencies(self):
+        """(f1, f2): the carrier in the first and second half of a period
+        while the loop drives the FM analog output with the MW switch on,
+        RF on and external FM on the SG386; else None."""
+        pulse, microwave = self.pulse_streamer, self.microwave
+        loop = getattr(pulse, "loop", None) if pulse is not None else None
+        channel = self.channel_map.get(MW_CHANNEL_NAME)
+        if not loop or microwave is None or channel not in loop.get("channels", ()):
+            return None
+        analog = [w for w in (loop.get("analog") or {}).values() if w]
+        fm_active = getattr(microwave, "fm_active", None)
+        if not analog or not callable(fm_active):
+            return None
+        try:
+            fdev = fm_active()
+            if fdev is None or not microwave.is_rf_on():
+                return None
+            carrier = float(microwave.get_frequency())
+        except Exception:
+            return None
+        windows = sorted(analog[0])
+        first = windows[0][2] if windows[0][0] == 0 else 0.0
+        second = windows[-1][2] if len(windows) > 1 else 0.0
+        return carrier + fdev * first, carrier + fdev * second
 
     def nv_depth_counts(self, frequency_hz, settings):
         """D(f): the simulated drop of the time-mean signal (counts, spot
@@ -393,6 +427,14 @@ class SimLockInCamera:
             if chop_phase is not None:
                 depth = self.nv_depth_counts(float(self.microwave.get_frequency()), settings)
                 angle = np.radians(SIM_NV_PHASE_DEG + chop_phase)
+                image = (-depth * self._nv_spot).astype(np.float32)
+                i += (image * np.float32(np.cos(angle)))[None]
+                q += (image * np.float32(np.sin(angle)))[None]
+            fm = self._fm_frequencies()
+            if fm is not None:
+                depth = (self.nv_depth_counts(fm[0], settings)
+                         - self.nv_depth_counts(fm[1], settings))
+                angle = np.radians(SIM_NV_PHASE_DEG)
                 image = (-depth * self._nv_spot).astype(np.float32)
                 i += (image * np.float32(np.cos(angle)))[None]
                 q += (image * np.float32(np.sin(angle)))[None]

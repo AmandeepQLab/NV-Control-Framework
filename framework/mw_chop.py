@@ -34,6 +34,16 @@ above (repeated every period P, each MW edge on a reference rising edge), the
 "lockInStartTrigger" channel starts the camera's recordings, and one pass is
 N x P. The background holds only the MW switch LOW; the reference and the
 start trigger run on unchanged.
+
+FM lock-in (MwChopSettings.mode == MODE_FM, framework/fm_modulation.py):
+the same loop, but the MW switch is HIGH all the time and the Pulse
+Streamer's analog output A0 ("fmModulation" in pulseGenerator.
+analogchannelNames) steps between +V_fm and -V_fm every half period into
+the SG386's MOD IN; the SG386 runs external DC FM (TYPE 1, MFNC 5, COUP 1,
+FDEV = deviation x 1 V / V_fm, MODL 1), so the carrier alternates between
+f + deviation and f - deviation and the camera demodulates
+S(f + dev) - S(f - dev). Background: A0 at 0 V (carrier constant, MW on).
+Every stop sends MODL 0; the chop mode sends MODL 0 before it starts.
 """
 
 from __future__ import annotations
@@ -42,6 +52,7 @@ import logging
 import math
 from dataclasses import asdict, dataclass
 
+from framework import fm_modulation as fmmod
 from framework.lockin_reference import (
     START_TRIGGER_CHANNEL_NAME,
     build_reference_loop,
@@ -71,6 +82,15 @@ MW_POWER_MAX_DBM = 20.0
 # Gate states recorded in the metadata.
 CHOPPING = "chopping"
 HELD_OFF = "held off (background)"
+# FM: the MW switch is held on; the gate is A0.
+FM_MODULATING = "held on, FM modulating"
+FM_HELD = "held on, FM off (A0 0 V, background)"
+
+# Modulation modes.
+MODE_CHOP = "chop"
+MODE_FM = "fm"
+MODES = (MODE_CHOP, MODE_FM)
+MODE_TEXT = {MODE_CHOP: "MW on/off chop", MODE_FM: "FM between two slopes"}
 
 
 @dataclass(frozen=True)
@@ -79,14 +99,34 @@ class MwChopSettings:
     frequency_hz: float = DEFAULT_MW_FREQUENCY_HZ
     power_dbm: float = DEFAULT_MW_POWER_DBM
     phase_deg: int = 0
+    mode: str = MODE_CHOP
+    fm_deviation_hz: float = fmmod.DEFAULT_DEVIATION_HZ
+    fm_amplitude_v: float = fmmod.DEFAULT_AMPLITUDE_V
+
+    @property
+    def fm(self):
+        return self.mode == MODE_FM
+
+    @property
+    def fdev_hz(self):
+        """The SG386's FDEV for FM (deviation at +-1 V on MOD IN)."""
+        return fmmod.fdev_setting_hz(self.fm_deviation_hz, self.fm_amplitude_v)
 
     def to_dict(self):
-        return asdict(self)
+        d = asdict(self)
+        if self.fm:
+            d["fm_fdev_setting_hz"] = self.fdev_hz
+        return d
 
     def text(self):
-        """"2.871354 GHz, -10.0 dBm, phase 0°"."""
-        return (f"{self.frequency_hz / 1e9:.6f} GHz, {self.power_dbm:.1f} dBm, "
+        """"2.871354 GHz, -10.0 dBm, phase 0°" (chop) or "FM ±8.061 MHz
+        (A0 ±1 V), 2.871354 GHz, -10.0 dBm, phase 0°"."""
+        base = (f"{self.frequency_hz / 1e9:.6f} GHz, {self.power_dbm:.1f} dBm, "
                 f"phase {self.phase_deg}°")
+        if self.fm:
+            return (f"FM ±{self.fm_deviation_hz / 1e6:.4g} MHz (A0 ±{self.fm_amplitude_v:g} V), "
+                    + base)
+        return base
 
 
 def settings_problem(settings: MwChopSettings):
@@ -103,6 +143,22 @@ def settings_problem(settings: MwChopSettings):
                 f"{MW_POWER_MAX_DBM:g} dBm.")
     if settings.phase_deg not in PHASES_DEG:
         return f"MW chop phase must be 0 or 180°, not {settings.phase_deg!r}."
+    if settings.mode not in MODES:
+        return f"Unknown MW modulation mode {settings.mode!r}."
+    if settings.fm:
+        return fmmod.fm_problem(settings.fm_deviation_hz, settings.fm_amplitude_v, [f])
+    return None
+
+
+def fm_unavailable_reason(microwave, analog_channel_map):
+    """Why the FM mode can't run (beyond unavailable_reason()), or None."""
+    if (analog_channel_map or {}).get(fmmod.FM_CHANNEL_NAME) is None:
+        return (f"No \"{fmmod.FM_CHANNEL_NAME}\" analog channel: add \"{fmmod.FM_CHANNEL_NAME}\" "
+                "with the analog output wired to the SG386's rear-panel MOD IN (0 for A0) "
+                "to pulseGenerator.analogchannelNames / analogchannelValues in "
+                "setupInfo.json.")
+    if microwave is not None and not fmmod.supports_fm(microwave):
+        return "The microwave driver has no FM commands."
     return None
 
 
@@ -169,6 +225,8 @@ def record_text(record):
     """One line for the console configure line and the window."""
     if not record or not record.get("enabled"):
         return "MW chop off"
+    if record.get("mode") == MODE_FM:
+        return _fm_record_text(record)
     def value(key, fmt):
         v = record.get(key)
         return "?" if v is None else format(v, fmt)
@@ -184,15 +242,40 @@ def record_text(record):
             f"{record.get('gate')}, {laser_text}")
 
 
+def _fm_record_text(record):
+    def value(key, fmt):
+        v = record.get(key)
+        return "?" if v is None else format(v, fmt)
+    def src(key):
+        return " (read back)" if record.get(key) == "read back" else " (requested)"
+    rf = record.get("rf_on")
+    rf_text = "?" if rf is None else ("on" if rf else "OFF")
+    laser = record.get("laser_channel")
+    laser_text = f"laser ch{laser} held on" if laser is not None else "no laser channel"
+    a0 = ("A0 0 V (background)" if record.get("gate") == FM_HELD
+          else f"A0 ±{value('fm_amplitude_v', 'g')} V")
+    return (f"MW FM on: {value('frequency_ghz', '.6f')} GHz{src('frequency_source')}, "
+            f"{value('power_dbm', '.1f')} dBm{src('power_source')}, RF {rf_text}, "
+            f"FM ±{value('fm_deviation_mhz', '.6g')} MHz via {a0} on "
+            f"A{record.get('fm_channel')}, {fmmod.read_back_text(record.get('sg386_modulation'))}, "
+            f"phase {record.get('phase_deg')}°, MW switch ch{record.get('mw_channel')} held on, "
+            f"{laser_text}")
+
+
 class MwChop:
     """One MW chop: SG386 CW + the Pulse Streamer pattern. The window
     builds one per "Run reference" and drops it at "Stop reference"."""
 
     def __init__(self, microwave, pulse, channel_map, settings: MwChopSettings,
-                 quarter: QuarterPeriodSettings = None):
+                 quarter: QuarterPeriodSettings = None, analog_channel_map=None):
         self.microwave = microwave
         self.pulse = pulse
         self.settings = settings
+        # FM: the analog channel into the SG386's MOD IN (None in chop mode).
+        self.fm_channel = ((analog_channel_map or {}).get(fmmod.FM_CHANNEL_NAME)
+                           if settings.fm else None)
+        # SG386 modulation read back after configuring (FM) / MODL 0 (chop).
+        self.modulation_read_back = None
         self.reference_channel, self.mw_channel, self.laser_channel = channels_from(channel_map)
         # Quarter-period triggering (off: the pattern is as before it existed).
         self.quarter = quarter or QuarterPeriodSettings()
@@ -208,7 +291,13 @@ class MwChop:
         return build_reference_loop(
             self.period_ns, self.reference_channel, quarter=self.quarter,
             start_channel=self.start_channel, mw_channel=self.mw_channel,
-            laser_channel=self.laser_channel, phase_deg=self.settings.phase_deg, mw_on=mw_on)
+            laser_channel=self.laser_channel, phase_deg=self.settings.phase_deg, mw_on=mw_on,
+            fm_channel=self.fm_channel,
+            fm_volts=self.settings.fm_amplitude_v if self.settings.fm else None)
+
+    @property
+    def fm(self):
+        return self.settings.fm
 
     def windows(self, mw_on=True):
         return self.pattern(mw_on).windows
@@ -234,22 +323,43 @@ class MwChop:
         if self.quarter.enabled and self.start_channel is None:
             raise RuntimeError(quarter_period_unavailable(
                 {"lockInReference": self.reference_channel}))
+        if self.fm:
+            reason = fm_unavailable_reason(self.microwave,
+                                           {fmmod.FM_CHANNEL_NAME: self.fm_channel})
+            if reason:
+                raise RuntimeError(reason)
         self.period_ns = period_for(reference_frequency_hz, self.quarter.enabled)
         pattern = self.pattern()   # checks channels and start trigger before anything is sent
         try:
             self.microwave.set_frequency(float(self.settings.frequency_hz))
             self.microwave.set_power(float(self.settings.power_dbm))
+            if self.fm:
+                fmmod.configure_fm(self.microwave, self.settings.fdev_hz)
+                self.modulation_read_back = fmmod.read_modulation(self.microwave)
+                problem = fmmod.fm_read_back_problem(self.modulation_read_back,
+                                                     self.settings.fdev_hz)
+                if problem:
+                    raise RuntimeError(f"SG386 FM not configured as requested: {problem}")
+                LOGGER.info("SG386 external FM configured: %s",
+                            fmmod.read_back_text(self.modulation_read_back))
+            else:
+                # Chop mode: no FM left from a previous session.
+                if fmmod.modulation_off(self.microwave, "before the MW chop") is False:
+                    raise RuntimeError("SG386 MODL 0 failed before the MW chop")
+                self.modulation_read_back = fmmod.read_modulation(self.microwave)
             self.microwave.rf_on()
             pattern.start(self.pulse)
         except Exception:
-            LOGGER.error("Starting the MW chop failed; switching RF off again")
+            LOGGER.error("Starting the MW %s failed; switching RF off again",
+                         "FM" if self.fm else "chop")
             self._stop_steps()
             raise
         self.active = True
-        self.gate = CHOPPING
-        LOGGER.info("MW chop started: %s, reference %.4f Hz on ch%s, MW switch ch%s, "
-                    "laser %s%s", self.settings.text(), self.frequency_hz,
-                    self.reference_channel, self.mw_channel,
+        self.gate = FM_MODULATING if self.fm else CHOPPING
+        LOGGER.info("MW %s started: %s, reference %.4f Hz on ch%s, MW switch ch%s%s, "
+                    "laser %s%s", "FM" if self.fm else "chop", self.settings.text(),
+                    self.frequency_hz, self.reference_channel, self.mw_channel,
+                    f" held on, FM on A{self.fm_channel}" if self.fm else "",
                     f"ch{self.laser_channel} held on" if self.laser_channel is not None
                     else "channel not configured",
                     f"; {pattern.text()}" if self.quarter.enabled else "")
@@ -268,6 +378,8 @@ class MwChop:
         except Exception as error:
             LOGGER.error("Switching the SG386 RF off after the MW chop failed: %r", error)
             problems.append(f"SG386 RF off: {error}")
+        if fmmod.modulation_off(self.microwave, "MW modulation stopped") is False:
+            problems.append("SG386 MODL 0 failed")
         return problems
 
     def stop(self):
@@ -277,8 +389,10 @@ class MwChop:
         self.active = False
         self.gate = None
         rf, _ = _read(self.microwave, "is_rf_on")
-        LOGGER.info("MW chop stopped: loop ended, RF %s", "?" if rf is None else
-                    ("still ON" if rf else "off (read back)"))
+        modl = fmmod.read_modulation(self.microwave).get("MODL")
+        LOGGER.info("MW %s stopped: loop ended, RF %s, MODL %s", "FM" if self.fm else "chop",
+                    "?" if rf is None else ("still ON" if rf else "off (read back)"),
+                    "?" if modl is None else f"{modl} (read back)")
         return problems
 
     def abandon_rf_off(self):
@@ -290,22 +404,40 @@ class MwChop:
             self.microwave.rf_off()
         except Exception as error:
             LOGGER.error("Switching the SG386 RF off failed: %r", error)
+        fmmod.modulation_off(self.microwave, "the loop was replaced")
 
     # ---- background -------------------------------------------------------
 
     def gate_off(self):
-        """MW switch held LOW, reference and laser unchanged."""
+        """Chop: MW switch held LOW, reference and laser unchanged. FM: A0
+        at 0 V (carrier constant, MW still on)."""
         self.pattern(mw_on=False).start(self.pulse)
+        if self.fm:
+            self.gate = FM_HELD
+            LOGGER.info("MW FM: A0 held at 0 V for the background (carrier %.6f GHz "
+                        "constant, MW on; reference %.4f Hz still running)",
+                        self.settings.frequency_hz / 1e9, self.frequency_hz)
+            return
         self.gate = HELD_OFF
         LOGGER.info("MW chop: MW switch held off for the background (reference "
                     "%.4f Hz still running)", self.frequency_hz)
 
     def gate_on(self):
-        """The chop again (after gate_off())."""
+        """The modulation again (after gate_off())."""
         self.pattern(mw_on=True).start(self.pulse)
+        if self.fm:
+            self.gate = FM_MODULATING
+            LOGGER.info("MW FM: A0 ±%g V restored after the background (phase %d°)",
+                        self.settings.fm_amplitude_v, self.settings.phase_deg)
+            return
         self.gate = CHOPPING
         LOGGER.info("MW chop: chop restored after the background (MW switch ch%s, "
                     "phase %d°)", self.mw_channel, self.settings.phase_deg)
+
+    @property
+    def held_off(self):
+        """The modulation is held off for a background."""
+        return self.gate in (HELD_OFF, FM_HELD)
 
     # ---- metadata -----------------------------------------------------------
 
@@ -321,8 +453,10 @@ class MwChop:
             frequency, f_source = self.settings.frequency_hz, "requested"
         if power is None:
             power, p_source = self.settings.power_dbm, "requested"
-        return {
+        record = {
             "enabled": True,
+            "mode": self.settings.mode,
+            "mode_text": MODE_TEXT[self.settings.mode],
             "gate": self.gate,
             "frequency_hz": float(frequency),
             "frequency_ghz": float(frequency) / 1e9,
@@ -343,8 +477,51 @@ class MwChop:
             "laser_channel": self.laser_channel,
             "laser_held_on": self.laser_channel is not None,
             "quarter_period": bool(self.quarter.enabled),
-            "reference_loop": self.pattern(mw_on=self.gate != HELD_OFF).record(),
+            "reference_loop": self.pattern(mw_on=not self.held_off).record(),
+            "sg386_modulation": fmmod.read_modulation(self.microwave),
         }
+        if self.fm:
+            record.update({
+                "phase_meaning": ("f + deviation (A0 +V) while the reference is high"
+                                  if self.settings.phase_deg == 0 else
+                                  "f - deviation (A0 -V) while the reference is high"),
+                "fm_deviation_hz": float(self.settings.fm_deviation_hz),
+                "fm_deviation_mhz": float(self.settings.fm_deviation_hz) / 1e6,
+                "fm_amplitude_v": float(self.settings.fm_amplitude_v),
+                "fm_fdev_setting_hz": float(self.settings.fdev_hz),
+                "fm_channel": self.fm_channel,
+                "fm_signal": "S(f + deviation) - S(f - deviation) (phase 0°)",
+                "fm_wiring": "Pulse Streamer analog A%s -> SG386 rear-panel MOD IN "
+                             "(+-1 V = FDEV)" % self.fm_channel,
+            })
+        return record
+
+
+def modulation_of(record):
+    """"chop" / "fm" of a record with the modulation on, else None (old
+    records without "mode" were chop)."""
+    if not record or not record.get("enabled"):
+        return None
+    return record.get("mode") or MODE_CHOP
+
+
+def modulation_record(record):
+    """The MW modulation of a burst / sweep for metadata: "mode" ("chop",
+    "fm" or None), and in FM the deviation, V_fm, FDEV, the A0 channel;
+    always the SG386 modulation read-back (MODL/TYPE/MFNC/FDEV/COUP)."""
+    mode = modulation_of(record)
+    out = {"mode": mode, "mode_text": MODE_TEXT.get(mode, "MW modulation off")}
+    if mode == MODE_FM:
+        out.update({
+            "fm_deviation_hz": record.get("fm_deviation_hz"),
+            "fm_amplitude_v": record.get("fm_amplitude_v"),
+            "fm_fdev_setting_hz": record.get("fm_fdev_setting_hz"),
+            "fm_channel": record.get("fm_channel"),
+            "fm_driven": record.get("gate") == FM_MODULATING,
+            "signal": "S(f + deviation) - S(f - deviation) at the carrier f (phase 0°)",
+        })
+    out["sg386_modulation"] = (record or {}).get("sg386_modulation")
+    return out
 
 
 def laser_on(record):

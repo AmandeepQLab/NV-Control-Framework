@@ -140,7 +140,7 @@ class ActionLoopTests(_WindowCase):
         self.assertIsNotNone(self.pulse.loop)
         self.assertEqual(w.loop_owner, lcw.LOOP_BURST)
         self.assert_state(lcw.REFERENCE_ACTION, "Reference: running (burst)")
-        self.assertIn("f_ref 1037.0002 Hz, normal, MW chop off",
+        self.assertIn("f_ref 1037.0002 Hz, normal, MW modulation off",
                       w.reference_state_label.text())
         self.assertTrue(w.reference_loop_button.isChecked())
         self.assertFalse(w.reference_loop_button.isEnabled())

@@ -35,6 +35,12 @@ LED's modulation off too if the LED is on; `method` records which
 ("MW chop off", "LED modulation off", both, or "no modulation source").
 The laser gate (held on by the MW chop) changes the DC light like the LED's
 offset, so mismatch() also compares it when the caller passes it.
+
+In the FM lock-in mode (framework/fm_modulation.py) the background is taken
+with A0 at 0 V: the carrier constant and the MW on ("FM off (A0 0 V, MW
+on)"). The MW is on for an FM background and off for a chop background,
+which changes the DC fluorescence, so mismatch() also compares the
+modulation mode ("MW modulation (chop / FM)") when the caller passes it.
 """
 
 from __future__ import annotations
@@ -124,20 +130,28 @@ METHOD_MW_CHOP_OFF = "MW chop off"
 METHOD_LED_MODULATION_OFF = "LED modulation off"
 METHOD_BOTH = "MW chop off, LED modulation off"
 METHOD_NONE = "no modulation source (LED off, no MW chop)"
+METHOD_FM_OFF = "FM off (A0 0 V, MW on)"
+METHOD_FM_BOTH = "FM off (A0 0 V, MW on), LED modulation off"
 
 
-def background_method(mw_chop_running, led_enabled):
+def background_method(mw_chop_running, led_enabled, fm=False):
+    if mw_chop_running and fm:
+        return METHOD_FM_BOTH if led_enabled else METHOD_FM_OFF
     if mw_chop_running:
         return METHOD_BOTH if led_enabled else METHOD_MW_CHOP_OFF
     return METHOD_LED_MODULATION_OFF if led_enabled else METHOD_NONE
 
 
-def mismatch(background_settings, settings, background_laser=None, laser=None):
+def mismatch(background_settings, settings, background_laser=None, laser=None,
+             background_modulation=False, modulation=False):
     """Names of the compared lock-in settings that differ between a
     background's settings and *settings* (LockInSettings or their
     to_dict()); [] when the background applies. With both *background_laser*
     and *laser* given (laser gate held on by the MW chop, True/False), a
-    difference is listed as "laser (MW chop)"."""
+    difference is listed as "laser (MW chop)". With both
+    *background_modulation* and *modulation* given ("chop" / "fm"), a
+    difference is listed as "MW modulation (chop / FM)" (modulation on vs
+    off is the laser comparison's)."""
     bg = _settings_dict(background_settings)
     now = _settings_dict(settings)
     fields = list(COMPARED_FIELDS)
@@ -156,6 +170,8 @@ def mismatch(background_settings, settings, background_laser=None, laser=None):
         differ.append("LED DC level")
     if background_laser is not None and laser is not None and bool(background_laser) != bool(laser):
         differ.append("laser (MW chop)")
+    if background_modulation and modulation and background_modulation != modulation:
+        differ.append("MW modulation (chop / FM)")
     return differ
 
 
@@ -215,7 +231,10 @@ class LockInBackground:
         return self.timestamp.strftime("%Y-%m-%d %H:%M:%S")
 
     def label_text(self):
-        mw = ", MW chop off for it (laser on)" if self.mw_chop.get("enabled") else ""
+        mw = ""
+        if self.mw_chop.get("enabled"):
+            mw = (", FM off for it (A0 0 V, MW on, laser on)"
+                  if self.mw_chop.get("mode") == "fm" else ", MW chop off for it (laser on)")
         return f"Background: {self.timestamp_text()}, {settings_text(self.settings)}{mw}"
 
     def metadata(self):

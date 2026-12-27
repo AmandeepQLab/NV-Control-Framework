@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
 
 from framework import lockin_background as bgmod
 from framework import lockin_odmr as lo
+from framework import fm_modulation as fmmod
 from framework import mw_chop as chop
 from gui import style
 from gui.widgets import run_button
@@ -142,9 +143,10 @@ class SweepWorker(QObject):
         finally:
             self.mw_chop.gate_on()
         self._settle()
+        method = bgmod.METHOD_FM_OFF if self.mw_chop.fm else bgmod.METHOD_MW_CHOP_OFF
         return bgmod.background_from(burst.i, burst.q, self.settings,
                                      read_back=dict(getattr(self.camera, "read_back", None) or {}),
-                                     method=bgmod.METHOD_MW_CHOP_OFF, mw_chop=record)
+                                     method=method, mw_chop=record)
 
     def _read_frequency(self):
         reader = getattr(self.microwave, "get_frequency", None)
@@ -564,6 +566,21 @@ class LockInOdmrSweep(QObject):
         reason = chop.unavailable_reason(w.microwave, w.pulse, w.hardware.get("channels"))
         if reason:
             return f"MW chop: {reason}"
+        # The modulation the sweep will run under: the running one, else the
+        # one selected (the sweep starts it).
+        running = w.mw_chop is not None and w.mw_chop.active
+        mw_settings = w.mw_chop.settings if running else w.mw_chop_settings()
+        if mw_settings.fm:
+            if not running:
+                reason = w.fm_unavailable()
+                if reason:
+                    return f"MW FM: {reason}"
+            # The carrier is stepped: FDEV must be within the SG386's limit
+            # at every sweep frequency (its band can change along the way).
+            problem = fmmod.fm_problem(mw_settings.fm_deviation_hz, mw_settings.fm_amplitude_v,
+                                       lo.frequency_list(sweep))
+            if problem:
+                return f"MW FM: {problem}"
         if w.reference_loop_button.isChecked() and w.mw_chop is None:
             return ("The reference runs without MW chop. Stop it (the sweep starts the "
                     "reference with MW chop itself) or switch MW chop on.")
@@ -1027,6 +1044,7 @@ class LockInOdmrSweep(QObject):
             "lockin_settings": self.lockin_settings.to_dict(),
             "sweep_settings": self.sweep_settings.to_dict(),
             "mw_chop": summary.get("mw_chop"),
+            "modulation": chop.modulation_record(summary.get("mw_chop")),
             "reference_loop": getattr(self, "reference_loop", None),
             "read_back": summary.get("read_back"),
             "camera": getattr(w.camera, "identity", None),

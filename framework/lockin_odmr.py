@@ -506,6 +506,13 @@ def save_sweep(directory, data: SweepData, metadata, when=None):
         f.attrs["metadata_json"] = text
         f.attrs["theta_deg"] = data.theta()
         f.attrs["roi_px"] = np.array(roi if roi is not None else [-1, -1, -1, -1])
+        # The MW modulation (chop / FM), also in metadata_json["modulation"].
+        modulation = meta.get("modulation") or {}
+        f.attrs["modulation_mode"] = str(modulation.get("mode") or "none")
+        if modulation.get("mode") == "fm":
+            f.attrs["fm_deviation_hz"] = float(modulation.get("fm_deviation_hz"))
+            f.attrs["fm_amplitude_v"] = float(modulation.get("fm_amplitude_v"))
+            f.attrs["fm_fdev_setting_hz"] = float(modulation.get("fm_fdev_setting_hz"))
     sidecar = dict(meta)
     sidecar["h5_file"] = h5_path.name
     with open(json_path, "w", encoding="utf-8") as handle:

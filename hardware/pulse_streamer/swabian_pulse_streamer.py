@@ -6,6 +6,7 @@ import re
 from pulsestreamer import PulseStreamer, OutputState
 
 from hardware.pulse_streamer.loop_sequence import (
+    compile_analog_loop,
     compile_loop,
     loop_state,
     reference_period_ns,
@@ -252,7 +253,7 @@ class SwabianPulseStreamer:
         """
         if self.loop is not None:
             self._stream_loop(self.loop["period_ns"], self.loop["windows"],
-                              self.loop.get("info"))
+                              self.loop.get("info"), self.loop.get("analog"))
             LOGGER.debug("sync_outputs: loop re-streamed with persistent levels %s",
                          self.persistent_outputs)
             return
@@ -277,25 +278,32 @@ class SwabianPulseStreamer:
     # =====================================================
 
     def _persistent_state(self):
+        # Analog outputs idle at 0 V (OutputState's default A0 = A1 = 0).
         return OutputState(
             digi=[ch for ch, state in self.persistent_outputs.items() if state])
 
-    def _stream_loop(self, period_ns, high_windows, info=None):
+    def _stream_loop(self, period_ns, high_windows, info=None, analog=None):
         compiled = compile_loop(period_ns, high_windows, self.persistent_outputs)
+        analog_compiled = compile_analog_loop(period_ns, analog)
         seq = self.ps.createSequence()
         for ch, pattern in compiled.items():
             seq.setDigital(ch, pattern)
+        for ch, pattern in analog_compiled.items():
+            seq.setAnalog(ch, pattern)
         self.ps.stream(seq, n_runs=PulseStreamer.REPEAT_INFINITELY,
                        final=self._persistent_state())
-        self.loop = loop_state(period_ns, high_windows, info)
+        self.loop = loop_state(period_ns, high_windows, info, analog)
         return compiled
 
-    def start_loop(self, period_ns, high_windows, info=None):
+    def start_loop(self, period_ns, high_windows, info=None, analog=None):
         """Loop one exact *period_ns* pass forever (no tail): channels in
         *high_windows* ({ch: [(start_ns, duration_ns)]}) are HIGH inside
         their windows, every other channel holds its persistent level.
-        Replaces whatever was streaming. Returns the compiled patterns."""
-        compiled = self._stream_loop(period_ns, high_windows, info)
+        *analog* ({analog ch: [(start_ns, duration_ns, volts)]}) drives the
+        analog outputs (0 V outside the windows; channels not named stay at
+        0 V). Replaces whatever was streaming. Returns the compiled
+        digital patterns."""
+        compiled = self._stream_loop(period_ns, high_windows, info, analog)
         LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s%s",
                     self.loop["frequency_hz"], int(period_ns), sorted(high_windows),
                     f"; {info['text']}" if info and info.get("text") else "")
@@ -310,8 +318,8 @@ class SwabianPulseStreamer:
 
     def stop_loop(self):
         """End a running loop: every channel to its persistent level
-        (relays kept, the reference and MW channels LOW). Safe without a
-        loop."""
+        (relays kept, the reference and MW channels LOW, analog outputs
+        0 V). Safe without a loop."""
         if self.loop is None:
             return
         self.loop = None

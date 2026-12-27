@@ -2,6 +2,7 @@ import logging
 import time
 
 from hardware.pulse_streamer.loop_sequence import (
+    compile_analog_loop,
     compile_loop,
     loop_state,
     reference_period_ns,
@@ -31,6 +32,8 @@ class SimPulseStreamer:
         # per-channel patterns, as SwabianPulseStreamer would stream them.
         self.loop = None
         self.loop_patterns = None
+        # Compiled analog patterns of the loop ({} = every analog output at 0 V).
+        self.analog_patterns = {}
         # Per-channel level after stop_loop() (no device to hold it).
         self.last_constant = None
 
@@ -122,7 +125,7 @@ class SimPulseStreamer:
         """
         if self.loop is not None:
             self._stream_loop(self.loop["period_ns"], self.loop["windows"],
-                              self.loop.get("info"))
+                              self.loop.get("info"), self.loop.get("analog"))
         LOGGER.debug("sync_outputs -> %s (simulated)", self.persistent_outputs)
 
     def get_digital_output(self, channel):
@@ -139,14 +142,16 @@ class SimPulseStreamer:
                            caller, self.loop["frequency_hz"])
             self.loop = None
             self.loop_patterns = None
+            self.analog_patterns = {}
 
-    def _stream_loop(self, period_ns, high_windows, info=None):
+    def _stream_loop(self, period_ns, high_windows, info=None, analog=None):
         self.loop_patterns = compile_loop(period_ns, high_windows, self.persistent_outputs)
-        self.loop = loop_state(period_ns, high_windows, info)
+        self.analog_patterns = compile_analog_loop(period_ns, analog)
+        self.loop = loop_state(period_ns, high_windows, info, analog)
         return self.loop_patterns
 
-    def start_loop(self, period_ns, high_windows, info=None):
-        compiled = self._stream_loop(period_ns, high_windows, info)
+    def start_loop(self, period_ns, high_windows, info=None, analog=None):
+        compiled = self._stream_loop(period_ns, high_windows, info, analog)
         LOGGER.info("Loop started: %.3f Hz (period %d ns) on channel(s) %s%s (simulated)",
                     self.loop["frequency_hz"], int(period_ns), sorted(high_windows),
                     f"; {info['text']}" if info and info.get("text") else "")
@@ -162,6 +167,7 @@ class SimPulseStreamer:
             return
         self.loop = None
         self.loop_patterns = None
+        self.analog_patterns = {}
         self.last_constant = {ch: int(bool(v)) for ch, v in self.persistent_outputs.items()}
         LOGGER.info("Loop stopped; outputs at their persistent levels (simulated)")
 

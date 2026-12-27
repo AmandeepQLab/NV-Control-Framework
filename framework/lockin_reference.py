@@ -28,6 +28,17 @@ quarter_period_ns()) and one pass is N x P:
     quadrant. Its edges are kept >= 5 µs from every reference edge
     (loop_sequence.start_trigger_problem()).
 
+FM lock-in (framework/fm_modulation.py; *fm_channel* given), normal or
+quarter-period as above, instead of the MW chop:
+  * "MW": HIGH for the whole pass (MW on all the time);
+  * "greenLaser": HIGH for the whole pass;
+  * analog "fmModulation" (A0 -> SG386 MOD IN): +V_fm in the first half of
+    every period P and -V_fm in the second (phase 0°; 180°: inverted), each
+    step on a reference rising edge, like the MW switch's edges in chop
+    mode. Background (*mw_on* False): A0 at 0 V, MW still on (carrier
+    constant).
+Without FM the analog outputs are not driven (0 V).
+
 Channel numbers always come from the channel map (setupInfo.json's
 pulseGenerator.channelNames / channelValues); none is hard-coded.
 """
@@ -66,6 +77,21 @@ def mw_windows(period_ns, phase_deg):
     raise ValueError(f"MW chop phase must be 0 or 180°, not {phase_deg!r}")
 
 
+def fm_levels(period_ns, phase_deg, volts):
+    """A0 windows [(start_ns, duration_ns, volts)] within one period: +V in
+    the first half and -V in the second (0°), or the reverse (180°)."""
+    period_ns = int(period_ns)
+    half = period_ns // 2
+    volts = float(volts)
+    if phase_deg == 0:
+        first, second = volts, -volts
+    elif phase_deg == 180:
+        first, second = -volts, volts
+    else:
+        raise ValueError(f"FM phase must be 0 or 180°, not {phase_deg!r}")
+    return [(0, half, first), (half, period_ns - half, second)]
+
+
 def period_for(frequency, quarter_period=False):
     """P (ns) for *frequency* Hz: a multiple of 4 ns with quarter-period
     triggering, else the closest whole ns."""
@@ -102,6 +128,11 @@ class ReferenceLoop:
     mw_channel: int | None = None
     laser_channel: int | None = None
     channels_used: tuple = field(default_factory=tuple)
+    # FM lock-in: {analog channel: [(start_ns, duration_ns, volts)]} ({} = 0 V).
+    analog: dict = field(default_factory=dict)
+    fm_channel: int | None = None
+    fm_volts: float | None = None
+    phase_deg: int = 0
 
     @property
     def reference_hz(self):
@@ -131,19 +162,34 @@ class ReferenceLoop:
         """Stream it (normal mode: start_loop(period, windows), exactly as
         before quarter-period triggering existed)."""
         info = self.info()
+        if self.fm_channel is not None:
+            # FM: the analog pattern too (A0 at 0 V for a background).
+            return pulse.start_loop(self.length_ns, self.windows, info=info,
+                                    analog=self.analog)
         if info is None:
             return pulse.start_loop(self.length_ns, self.windows)
         return pulse.start_loop(self.length_ns, self.windows, info=info)
 
+    @property
+    def modulation(self):
+        """"fm", "chop" or None (reference only)."""
+        if self.fm_channel is not None:
+            return "fm"
+        return "chop" if self.mw_channel is not None else None
+
     def text(self):
         """One line for logs and the window."""
+        fm = ""
+        if self.fm_channel is not None:
+            fm = (f"; FM on A{self.fm_channel} +-{self.fm_volts:g} V" if self.analog
+                  else f"; FM A{self.fm_channel} at 0 V (background)")
         if not self.quarter_period:
             return (f"reference {self.reference_hz:.4f} Hz (period {self.period_ns} ns) "
-                    f"on ch{self.reference_channel}")
+                    f"on ch{self.reference_channel}{fm}")
         return (f"quarter-period: f_ref {self.reference_hz:.4f} Hz (P {self.period_ns} ns), "
                 f"ch{self.reference_channel} at 4 x f_ref ({4 * self.reference_hz:.4f} Hz, "
                 f"P/4 {self.signal_period_ns} ns), start trigger ch{self.start_channel} every "
-                f"{self.divider} P ({self.length_ns} ns) at +{self.offset_ns / 1000:g} µs")
+                f"{self.divider} P ({self.length_ns} ns) at +{self.offset_ns / 1000:g} µs{fm}")
 
     def record(self):
         """Metadata of the pattern (burst JSON, sweep HDF5)."""
@@ -161,6 +207,11 @@ class ReferenceLoop:
             "start_trigger_offset_ns": self.offset_ns,
             "mw_channel": self.mw_channel,
             "laser_channel": self.laser_channel,
+            "modulation": self.modulation,
+            "fm_channel": self.fm_channel,
+            "fm_amplitude_v": self.fm_volts if self.fm_channel is not None else None,
+            "fm_driven": bool(self.analog) if self.fm_channel is not None else None,
+            "fm_phase_deg": self.phase_deg if self.fm_channel is not None else None,
             "definitions": {
                 "reference_period_ns": "P = 1 / f_ref (a multiple of 4 ns with "
                                        "quarter-period triggering)",
@@ -170,19 +221,27 @@ class ReferenceLoop:
                 "loop_length_ns": "one pass of the looped Pulse Streamer pattern",
                 "start_trigger_offset_ns": "rising edge of the start trigger (camera FI3, "
                                            "RecordingStart) after the pattern's start",
+                "fm_amplitude_v": "FM lock-in: A0 (-> SG386 MOD IN) is +V in the first "
+                                  "half of every period P and -V in the second (phase "
+                                  "0°; inverted at 180°); 0 V when fm_driven is false "
+                                  "(background)",
             },
         }
 
 
 def build_reference_loop(period_ns, reference_channel, *, quarter: QuarterPeriodSettings = None,
                          start_channel=None, mw_channel=None, laser_channel=None,
-                         phase_deg=0, mw_on=True):
+                         phase_deg=0, mw_on=True, fm_channel=None, fm_volts=None):
     """The pattern for one loop pass (see the module docstring).
 
     *mw_channel* None: no MW chop (reference only, and in quarter-period
     mode the start trigger). With a MW channel, *mw_on* False holds the MW
     switch at its persistent level (LOW) for a background; the reference,
-    the start trigger and the laser are unchanged. Raises ValueError
+    the start trigger and the laser are unchanged.
+
+    *fm_channel* (an analog channel; needs *mw_channel*): FM lock-in, the
+    MW switch held HIGH and A0 at +-*fm_volts* (fm_levels()); *mw_on*
+    False holds A0 at 0 V instead (background). Raises ValueError
     (nothing is sent) for a bad channel set or start trigger."""
     if reference_channel is None:
         raise ValueError("No lock-in reference channel")
@@ -193,15 +252,29 @@ def build_reference_loop(period_ns, reference_channel, *, quarter: QuarterPeriod
     if len(set(used)) != len(used):
         raise ValueError(f"Reference, MW switch, laser and start trigger must be different "
                          f"channels: {used}")
+    fm = fm_channel is not None
+    if fm:
+        if mw_channel is None:
+            raise ValueError("FM lock-in needs the MW switch channel")
+        if fm_volts is None:
+            raise ValueError("FM lock-in needs the A0 amplitude V_fm")
+        fm_levels(period_ns, phase_deg, fm_volts)   # checks phase
+    fm_fields = dict(fm_channel=fm_channel, fm_volts=None if not fm else float(fm_volts),
+                     phase_deg=int(phase_deg) if phase_deg in (0, 180) else 0)
     if not quarter.enabled:
         windows = {reference_channel: square_wave(period_ns)}
-        if mw_channel is not None and mw_on:
+        analog = {}
+        if fm:
+            windows[mw_channel] = [(0, period_ns)]
+            if mw_on:
+                analog = {fm_channel: fm_levels(period_ns, phase_deg, fm_volts)}
+        elif mw_channel is not None and mw_on:
             windows[mw_channel] = mw_windows(period_ns, phase_deg)
         if mw_channel is not None and laser_channel is not None:
             windows[laser_channel] = [(0, period_ns)]
         return ReferenceLoop(period_ns, period_ns, windows, reference_channel,
                              mw_channel=mw_channel, laser_channel=laser_channel,
-                             channels_used=tuple(used))
+                             channels_used=tuple(used), analog=analog, **fm_fields)
     if start_channel is None:
         raise ValueError(quarter_period_unavailable({REFERENCE_CHANNEL_NAME: reference_channel}))
     problem = start_trigger_problem(period_ns, quarter.divider, quarter.offset_ns)
@@ -211,7 +284,17 @@ def build_reference_loop(period_ns, reference_channel, *, quarter: QuarterPeriod
     length = divider * period_ns
     signal = period_ns // 4
     windows = {reference_channel: [(k * signal, signal // 2) for k in range(4 * divider)]}
-    if mw_channel is not None:
+    analog = {}
+    if fm:
+        windows[mw_channel] = [(0, length)]
+        if mw_on:
+            analog = {fm_channel: [(j * period_ns + start, duration, volts)
+                                   for j in range(divider)
+                                   for start, duration, volts in
+                                   fm_levels(period_ns, phase_deg, fm_volts)]}
+        if laser_channel is not None:
+            windows[laser_channel] = [(0, length)]
+    elif mw_channel is not None:
         if mw_on:
             windows[mw_channel] = [(j * period_ns + start, duration)
                                    for j in range(divider)
@@ -222,4 +305,4 @@ def build_reference_loop(period_ns, reference_channel, *, quarter: QuarterPeriod
     return ReferenceLoop(period_ns, length, windows, reference_channel, quarter_period=True,
                          divider=divider, offset_ns=offset, start_channel=start_channel,
                          mw_channel=mw_channel, laser_channel=laser_channel,
-                         channels_used=tuple(used))
+                         channels_used=tuple(used), analog=analog, **fm_fields)

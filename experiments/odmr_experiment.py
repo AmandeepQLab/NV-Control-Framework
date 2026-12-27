@@ -1002,6 +1002,15 @@ class ODMRExperiment(ScanExperiment):
         mw = self.hw["microwave"]
         timing = self._timing
 
+        if not getattr(self, "_modulation_off_sent", False):
+            # CW ODMR: no FM left on from the lock-in camera's FM mode
+            # (MODL 0, once per experiment, before the first point's RF on).
+            off = getattr(mw, "modulation_off", None)
+            if callable(off):
+                off()
+                LOGGER.debug("SG386 modulation off (MODL 0) before the ODMR scan")
+            self._modulation_off_sent = True
+
         t0 = time.perf_counter() if timing else None
         mw.set_frequency(frequency)
         self._record_timing(None, None, "visa_set_frequency", t0)

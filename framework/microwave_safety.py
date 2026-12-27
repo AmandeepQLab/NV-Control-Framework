@@ -19,6 +19,9 @@ RF_STATE_DEFINITIONS = {
     "sg386_rf_on": "RF output state just after that command (see sg386_rf_state_source)",
     "sg386_rf_state_source": "'read back' (queried from the instrument) or "
                              "'commanded' (the driver cannot read it back)",
+    "sg386_modulation_off_commanded": "MODL 0 (modulation off, e.g. after the lock-in "
+                                      "camera's FM mode) was sent at the start of this "
+                                      "run without error",
     "sg386_frequency_hz": "frequency setting read from the SG386 at run start",
     "sg386_power_dbm": "amplitude setting read from the SG386 at run start",
     "mw_gate_channel": "Pulse Streamer channel of the MW switch (config 'MW')",
@@ -44,6 +47,15 @@ def ensure_rf_off(microwave, pulse_streamer=None, gate_channel=None):
             LOGGER.exception("Could not switch the SG386 RF output off")
             record["sg386_rf_off_commanded"] = False
             record["sg386_error"] = repr(error)
+
+        off = getattr(microwave, "modulation_off", None)
+        if callable(off):
+            try:
+                off()
+                record["sg386_modulation_off_commanded"] = True
+            except Exception as error:
+                LOGGER.exception("Could not switch the SG386 modulation off (MODL 0)")
+                record["sg386_modulation_off_commanded"] = False
 
         read_rf = getattr(microwave, "is_rf_on", None)
         if callable(read_rf):

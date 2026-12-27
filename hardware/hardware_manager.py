@@ -185,6 +185,12 @@ class HardwareManager:
 
         LOGGER.debug("Channel map: %s", self.hardware["channels"])
 
+        # Analog outputs (pulseGenerator.analogchannelNames / Values), e.g.
+        # "fmModulation" (A0 -> SG386 MOD IN, the lock-in FM mode).
+        self.hardware["analog_channels"] = dict(zip(
+            ps_cfg.get("analogchannelNames") or [], ps_cfg.get("analogchannelValues") or []))
+        LOGGER.debug("Analog channel map: %s", self.hardware["analog_channels"])
+
         # =================================================
         # MICROWAVE SOURCE
         # =================================================
@@ -429,6 +435,14 @@ class HardwareManager:
         except Exception as error:
             LOGGER.warning("Could not switch the SG386 RF output off at startup: %r", error)
             return False
+        # No modulation left on from a previous session (lock-in FM mode).
+        off = getattr(mw, "modulation_off", None)
+        if callable(off):
+            try:
+                off()
+            except Exception as error:
+                LOGGER.warning("Could not switch the SG386 modulation off (MODL 0) at "
+                               "startup: %r", error)
         # INFO, but shown in the startup summary rather than on its own line.
         LOGGER.debug("SG386 RF output switched off at startup")
         return True
@@ -687,7 +701,7 @@ class HardwareManager:
 
         if self.hardware.get("microwave") is not None:
             report = self._release_device(
-                "microwave", ("rf_off",), MICROWAVE_CLOSE_TIMEOUT_S)
+                "microwave", ("modulation_off", "rf_off"), MICROWAVE_CLOSE_TIMEOUT_S)
             rf = report["rf"] or "commanded"
             rows.append(self._release_row(
                 "SG386", report, f"RF off ({rf}), closed", MICROWAVE_CLOSE_TIMEOUT_S))

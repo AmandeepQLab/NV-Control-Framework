@@ -9,7 +9,12 @@ reference. With "MW chop" on, the reference also chops the microwave: the
 SG386 runs CW (RF on) and the MW switch channel (the ODMR's "MW") is a square
 wave with the same period, in phase or 180° shifted, with the laser gate held
 on as in CW ODMR (framework/mw_chop.py); stopping the reference switches RF
-off and returns every output to its idle level. "Quarter-period triggering
+off and returns every output to its idle level. Its "Modulation" selector
+also offers "FM between two slopes" (framework/fm_modulation.py): the MW
+switch stays on, the Pulse Streamer's analog A0 (-> SG386 MOD IN) steps
+between +V_fm and -V_fm every half period and the SG386 runs external DC
+FM, so the camera demodulates S(f + dev) - S(f - dev); every stop sends
+MODL 0. "Quarter-period triggering
 (DivideBy4, slip-free)" puts 4 x f_ref on the reference channel (the camera
 divides it by 4) and a start trigger on "lockInStartTrigger" (-> FI3,
 RecordingStart), so the lock-in phase neither slips nor changes between
@@ -49,6 +54,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget,
 )
 
+from framework import fm_modulation as fmmod
 from framework import lockin_analysis as analysis
 from framework import lockin_background as bgmod
 from framework import lockin_burst_saving
@@ -276,7 +282,8 @@ class BurstWorker(QObject):
         restore = self.settings.led
         settings = replace(self.settings, led=bgmod.background_led(restore))
         chop_running = self._chop_running()
-        method = bgmod.background_method(chop_running, restore.enabled)
+        method = bgmod.background_method(chop_running, restore.enabled,
+                                         fm=chop_running and self.mw_chop.fm)
         previous_mode = self._modulation_mode() if restore.enabled else None
         error = None
         read_back = {}
@@ -367,6 +374,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         # triggering forced them (restored when it is switched off).
         self._before_quarter = None
         self.microwave = self.hardware.get("microwave")
+        # Analog outputs ("fmModulation": A0 -> SG386 MOD IN, FM mode).
+        self.analog_channels = dict(self.hardware.get("analog_channels") or {})
         # The running MW chop (framework/mw_chop.MwChop), or None.
         self.mw_chop = None
         # Default MW power: the ODMR window's current MW power (a callable
@@ -938,16 +947,60 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         """The "MW chop" section under "Reference output" (folded)."""
         self.mw_chop_check = QCheckBox("On")
         self.mw_chop_check.setToolTip(
-            "Chop the microwave with the reference: while \"Run reference\" runs, the "
-            "SG386 is in CW at the frequency and power below with RF on, and the MW "
-            "switch channel (the ODMR's \"MW\", from setupInfo.json) is a square wave "
-            "with the reference's period, so the camera demodulates the ODMR contrast. "
+            "Modulate the microwave with the reference: while \"Run reference\" runs, "
+            "the SG386 is at the frequency and power below with RF on, and the MW is "
+            "modulated at the reference frequency as chosen under \"Modulation\" (on/off "
+            "chop, or FM between two slopes), so the camera demodulates the ODMR signal. "
             "The laser gate is held on for the whole pattern, as during a CW ODMR frame. "
-            "Use an External reference. Stopping the reference switches RF off and the "
-            "MW switch LOW. Can't be changed while the reference runs.")
+            "Use an External reference. Stopping the reference switches RF off, the "
+            "SG386 modulation off (MODL 0) and the MW switch LOW. Can't be changed while "
+            "the reference runs.")
         self.mw_chop_section = CollapsibleSection(
-            "MW chop", checkbox=self.mw_chop_check, summary_inline=True)
+            "MW modulation", checkbox=self.mw_chop_check, summary_inline=True)
         body = self.mw_chop_section.body_layout()
+        self._mw_body = body
+        self.mw_mode_combo = QComboBox()
+        self.mw_mode_combo.addItems([chop.MODE_TEXT[chop.MODE_CHOP],
+                                     chop.MODE_TEXT[chop.MODE_FM]])
+        self._mw_mode_tooltip = (
+            "How the microwave is modulated at the reference frequency f_ref.\n"
+            "MW on/off chop: the SG386 runs CW and the MW switch (ch \"MW\") is on for "
+            "half of each period; the signal is the ODMR contrast S(f) (a dip).\n"
+            "FM between two slopes: the MW switch stays on and the Pulse Streamer's analog "
+            "output A0 (\"fmModulation\", wired to the SG386's rear-panel MOD IN, "
+            "+-1 V = full-scale deviation) steps between +V_fm and -V_fm every half "
+            "period; the SG386 runs external DC FM (TYPE FM, MFNC external, COUP DC, "
+            "FDEV = deviation x 1 V / V_fm, MODL 1). The carrier alternates between "
+            "f + deviation and f - deviation, so the camera demodulates "
+            "S(f + deviation) - S(f - deviation): zero at the line centre, opposite signs "
+            "on the two sides (a dispersive curve), and the common-mode fluctuation of the "
+            "NV signal (laser intensity, pointing) cancels within each period. Afterwards "
+            "(stop, end of a test burst / background / sweep that started it, failure, "
+            "window closed, an experiment, the chop mode, app exit) the SG386 modulation "
+            "is switched off (MODL 0). Locked while the reference runs.")
+        self.mw_mode_combo.setToolTip(self._mw_mode_tooltip)
+        body.addRow(_tipped("Modulation:", self.mw_mode_combo), self.mw_mode_combo)
+        self.fm_deviation_spin = style.double_spin(
+            0.001, 64.0, 3, fmmod.DEFAULT_DEVIATION_HZ / 1e6, " MHz",
+            "FM lock-in: the peak frequency deviation, in MHz: the carrier is "
+            "f + deviation in one half period and f - deviation in the other, so "
+            "the signal is S(f + deviation) - S(f - deviation). About half the ODMR line "
+            "width puts the two halves on the line's two steepest slopes. Default 8.061 "
+            "MHz. The SG386 is set to FDEV = deviation x (1 V / V_fm), its deviation at "
+            "+-1 V on MOD IN; that must not exceed the SG386's limit at the carrier "
+            "(16 MHz for 1.51875-3.0375 GHz, SG380 manual Table 11), checked before "
+            "anything is sent. Locked while the reference runs.", step=0.1)
+        body.addRow(_tipped("FM deviation:", self.fm_deviation_spin), self.fm_deviation_spin)
+        self.fm_amplitude_spin = style.double_spin(
+            0.0, fmmod.AMPLITUDE_MAX_V, 3, fmmod.DEFAULT_AMPLITUDE_V, " V",
+            "FM lock-in: the Pulse Streamer A0 level V_fm, in V: A0 is +V_fm in the first "
+            "half of each reference period and -V_fm in the second (0 V for a background), "
+            "into the SG386's rear-panel MOD IN (BNC, 100 kΩ; +-1 V = full-scale "
+            "deviation). Range 0-1 V (0 V is refused: no modulation); default 1.0 V. Check "
+            "the A0 amplitude into the SG386's high-impedance input on a scope first: the "
+            "deviation scales with the voltage that actually arrives. Locked while the "
+            "reference runs.", step=0.05)
+        body.addRow(_tipped("V_fm:", self.fm_amplitude_spin), self.fm_amplitude_spin)
         self.mw_frequency_spin = style.double_spin(
             chop.MW_FREQUENCY_MIN_HZ / 1e9, chop.MW_FREQUENCY_MAX_HZ / 1e9, 6,
             chop.DEFAULT_MW_FREQUENCY_HZ / 1e9, " GHz",
@@ -967,15 +1020,20 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.mw_phase_combo.addItems(["0° (MW on while reference high)",
                                       "180° (MW on while reference low)"])
         self.mw_phase_combo.setToolTip(
-            "Phase of the MW switch against the reference square wave. 0°: MW on during "
-            "the reference's high half period; 180°: during its low half. Swapping it "
-            "flips the sign of the demodulated signal (phase +180°), a check that a "
-            "signal comes from the MW. Locked while the reference runs.")
+            "Phase of the modulation against the reference square wave. MW chop: 0°: MW "
+            "on during the reference's high half period; 180°: during its low half. FM: "
+            "0°: f + deviation (A0 +V_fm) during the reference's high half; 180°: "
+            "f - deviation. Swapping it flips the sign of the demodulated signal (phase "
+            "+180°), a check that a signal comes from the MW. Locked while the reference "
+            "runs.")
         body.addRow(_tipped("Phase:", self.mw_phase_combo), self.mw_phase_combo)
         self.mw_chop_section.set_summary_provider(self._mw_chop_summary)
-        for widget in (self.mw_frequency_spin, self.mw_power_spin):
+        for widget in (self.mw_frequency_spin, self.mw_power_spin, self.fm_deviation_spin,
+                       self.fm_amplitude_spin):
             widget.valueChanged.connect(self.mw_chop_section.refresh_summary)
         self.mw_phase_combo.currentIndexChanged.connect(self.mw_chop_section.refresh_summary)
+        self.mw_mode_combo.currentIndexChanged.connect(self._on_mw_mode_changed)
+        self._show_fm_rows()
         self.mw_chop_check.toggled.connect(self._update_controls)
         form.addRow(self.mw_chop_section)
         self.mw_chop_section.refresh_summary()
@@ -1152,17 +1210,65 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         finally:
             self._setting_mw_power = False
 
+    def mw_mode(self):
+        """chop.MODE_CHOP or chop.MODE_FM, as selected."""
+        return chop.MODES[self.mw_mode_combo.currentIndex()]
+
+    def set_mw_mode(self, mode):
+        self.mw_mode_combo.setCurrentIndex(chop.MODES.index(mode))
+
     def mw_chop_settings(self):
         return chop.MwChopSettings(
             enabled=self.mw_chop_check.isChecked(),
             frequency_hz=round(self.mw_frequency_spin.value() * 1e9, 3),
             power_dbm=self.mw_power_spin.value(),
-            phase_deg=chop.PHASES_DEG[self.mw_phase_combo.currentIndex()])
+            phase_deg=chop.PHASES_DEG[self.mw_phase_combo.currentIndex()],
+            mode=self.mw_mode(),
+            fm_deviation_hz=round(self.fm_deviation_spin.value() * 1e6, 3),
+            fm_amplitude_v=self.fm_amplitude_spin.value())
+
+    def fm_unavailable(self):
+        """Why the FM mode can't be used with this hardware, or None."""
+        return (self._mw_chop_unavailable()
+                or chop.fm_unavailable_reason(self.microwave, self.analog_channels))
+
+    def _show_fm_rows(self):
+        fm = self.mw_mode() == chop.MODE_FM
+        for widget in (self.fm_deviation_spin, self.fm_amplitude_spin):
+            self._mw_body.setRowVisible(widget, fm)
+
+    def _on_mw_mode_changed(self, *_):
+        self._show_fm_rows()
+        self.mw_chop_section.refresh_summary()
+        self._update_controls()
+
+    def _update_fm_item(self):
+        """The FM entry is disabled (tooltip: why) without the hardware or
+        the "fmModulation" analog channel."""
+        reason = self.fm_unavailable()
+        item = self.mw_mode_combo.model().item(chop.MODES.index(chop.MODE_FM))
+        item.setEnabled(reason is None)
+        item.setToolTip(f"Not available: {reason}" if reason else
+                        "FM between two slopes: see the Modulation tooltip.")
+        if reason is not None and self.mw_mode() == chop.MODE_FM:
+            self.set_mw_mode(chop.MODE_CHOP)
+        self.mw_mode_combo.setToolTip(
+            self._mw_mode_tooltip + (f"\n\nFM not available: {reason}" if reason else ""))
+
+    def modulation_expected(self):
+        """"chop" / "fm" if a burst with the current settings runs under the
+        MW modulation (as laser_expected()), else None."""
+        if self.mw_chop is not None and self.mw_chop.active:
+            return self.mw_chop.settings.mode
+        if not self.laser_expected():
+            return None
+        return self.mw_mode()
 
     def _mw_chop_summary(self):
         if not self.mw_chop_check.isChecked():
             return "Off"
-        text = self.mw_chop_settings().text()
+        settings = self.mw_chop_settings()
+        text = settings.text()
         if self.mw_chop is not None and self.mw_chop.active:
             return f"Running: {text}"
         return f"On: {text}"
@@ -1301,7 +1407,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         """The running loop's pattern for metadata, or None without one."""
         if not getattr(self.pulse, "loop", None):
             return None
-        pattern = (self.mw_chop.pattern(self.mw_chop.gate != chop.HELD_OFF)
+        pattern = (self.mw_chop.pattern(not self.mw_chop.held_off)
                    if self.mw_chop is not None and self.mw_chop.active
                    else self.reference_pattern)
         return None if pattern is None else pattern.record()
@@ -1402,8 +1508,10 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self.mw_chop_check.setToolTip(f"Not available: {chop_reason}")
             if self.mw_chop_check.isChecked():
                 self.mw_chop_check.setChecked(False)
-        for widget in (self.mw_frequency_spin, self.mw_power_spin, self.mw_phase_combo):
+        for widget in (self.mw_frequency_spin, self.mw_power_spin, self.mw_phase_combo,
+                       self.mw_mode_combo, self.fm_deviation_spin, self.fm_amplitude_spin):
             widget.setEnabled(chop_editable)
+        self._update_fm_item()
         self._update_quarter_controls(loop_on, running, sweeping)
         self._update_reference_state()
         self.mw_chop_section.refresh_summary()
@@ -1471,9 +1579,19 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                          f"t_off {pattern.offset_ns / 1000:g} µs")
         else:
             parts.append("normal")
-        chop_on = self.mw_chop is not None and self.mw_chop.active
-        parts.append("MW chop on" if chop_on else "MW chop off")
+        parts.append(self._modulation_detail())
         return ", ".join(parts)
+
+    def _modulation_detail(self):
+        """"MW chop on" / "MW FM ±8.061 MHz (A0 ±1 V) on" / "MW modulation off"."""
+        if self.mw_chop is None or not self.mw_chop.active:
+            return "MW modulation off"
+        settings = self.mw_chop.settings
+        if settings.fm:
+            held = ", A0 0 V for a background" if self.mw_chop.held_off else ""
+            return (f"MW FM ±{settings.fm_deviation_hz / 1e6:.4g} MHz "
+                    f"(A0 ±{settings.fm_amplitude_v:g} V) on{held}")
+        return "MW chop on"
 
     def _update_reference_state(self):
         """The indicator next to "Run reference" (dot colour and line)."""
@@ -1510,8 +1628,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             c = self.mw_chop
             laser = (f", laser ch{c.laser_channel} on" if c.laser_channel is not None
                      else ", no laser channel")
-            gate = ("MW switch held off" if c.gate == chop.HELD_OFF
-                    else f"MW chop {c.settings.phase_deg}° on ch{c.mw_channel}")
+            if c.fm:
+                gate = (f"MW switch ch{c.mw_channel} on, "
+                        + (f"FM A{c.fm_channel} at 0 V" if c.held_off
+                           else f"FM A{c.fm_channel} ±{c.settings.fm_amplitude_v:g} V, "
+                                f"{c.settings.phase_deg}°"))
+            else:
+                gate = ("MW switch held off" if c.gate == chop.HELD_OFF
+                        else f"MW chop {c.settings.phase_deg}° on ch{c.mw_channel}")
             text += f"; {gate}{laser}; SG386 {c.settings.text()}, RF on"
         return text
 
@@ -1527,9 +1651,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         the status text; LoopStartError (nothing left running) if it can't."""
         chop_settings = self.mw_chop_settings()
         if chop_settings.enabled:
-            problem = self._mw_chop_unavailable() or chop.settings_problem(chop_settings)
+            problem = ((self.fm_unavailable() if chop_settings.fm
+                        else self._mw_chop_unavailable())
+                       or chop.settings_problem(chop_settings))
             if problem:
-                raise LoopStartError(f"MW chop: {problem}")
+                raise LoopStartError(
+                    f"MW {'FM' if chop_settings.fm else 'chop'}: {problem}")
         quarter = self.quarter_settings()
         if quarter.enabled:
             problem = self.quarter_period_unavailable() or self._quarter_problem()
@@ -1540,7 +1667,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             pulse_streamer_use.claim(self.pulse, OWNER)
             if chop_settings.enabled:
                 mw = chop.MwChop(self.microwave, self.pulse, self.hardware.get("channels"),
-                                 chop_settings, quarter=quarter)
+                                 chop_settings, quarter=quarter,
+                                 analog_channel_map=self.analog_channels)
                 actual = mw.start(frequency_hz(period))
                 self.mw_chop = mw
                 self.reference_pattern = mw.pattern()
@@ -1572,7 +1700,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         if quarter.enabled:
             text = f"Reference running: {self.reference_pattern.text()}"
         if self.mw_chop is not None:
-            text += f", MW chop {chop_settings.text()}, RF on"
+            text += (f", MW {chop_settings.text()}, RF on" if chop_settings.fm
+                     else f", MW chop {chop_settings.text()}, RF on")
         LOGGER.info("Lock-in reference started (%s): %s", owner if owner == LOOP_MANUAL
                     else f"for {LOOP_ACTION_TEXT[owner]}", self._reference_detail())
         self._set_loop_button(True)
@@ -1633,8 +1762,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         problems = self._stop_loop()
         if problems:
             QMessageBox.critical(self, "Reference not stopped cleanly", "\n".join(problems))
-        self.status_label.setText("Reference and MW chop stopped: RF off, MW switch off."
-                                  if chop_was_on else "Reference stopped.")
+        self.status_label.setText(
+            "Reference and MW modulation stopped: RF off, modulation off (MODL 0), MW "
+            "switch off." if chop_was_on else "Reference stopped.")
 
     def acquire_loop(self, action, settings, force=False):
         """Before *action* (LOOP_BURST, LOOP_BACKGROUND, LOOP_SWEEP): start
@@ -1661,7 +1791,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         problems = self._stop_loop()
         if problems:
             return f"reference NOT stopped cleanly ({'; '.join(problems)})"
-        return "reference stopped, RF off" if chop_was_on else "reference stopped"
+        return ("reference stopped, RF off, MODL 0" if chop_was_on
+                else "reference stopped")
 
     def _check_loop(self):
         """The loop can end without this window (a sequence streamed by
@@ -1743,7 +1874,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             note += (" Internal reference: the camera does not lock to the MW chop "
                      "(use External).")
         if background:
-            method = bgmod.background_method(self.mw_chop is not None, settings.led.enabled)
+            method = bgmod.background_method(
+                self.mw_chop is not None, settings.led.enabled,
+                fm=self.mw_chop is not None and self.mw_chop.fm)
             self.status_label.setText(
                 f"Configuring and taking a background of {settings.burst_frames} frames "
                 f"({method})…{note}")
@@ -2083,7 +2216,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         return result["image_i"], result["image_q"]
 
     def background_problem(self, settings=None, shape=None, what="current settings",
-                           laser=None):
+                           laser=None, modulation=False):
         """Why the background can't be subtracted from a burst with
         *settings* (and image *shape*, and the laser gate *laser*; default:
         the current state), or None if it can."""
@@ -2091,9 +2224,14 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             return "No background: take one with \"Take background\"."
         if laser is None:
             laser = self.laser_expected()
+        if modulation is False:
+            modulation = self.modulation_expected()
         differ = bgmod.mismatch(self.background.settings,
                                 self.get_settings() if settings is None else settings,
-                                background_laser=self.background.laser_on, laser=laser)
+                                background_laser=self.background.laser_on, laser=laser,
+                                background_modulation=chop.modulation_of(
+                                    self.background.mw_chop),
+                                modulation=modulation)
         if differ:
             verb = "differs" if len(differ) == 1 else "differ"
             return (f"Background stale: {', '.join(differ)} {verb} from the {what}; "
@@ -2110,7 +2248,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         result = self.last_result
         return self.background_problem(result["settings"], result["burst"].i.shape[1:],
                                        what="last burst's settings",
-                                       laser=chop.laser_on(result.get("mw_chop")))
+                                       laser=chop.laser_on(result.get("mw_chop")),
+                                       modulation=chop.modulation_of(result.get("mw_chop")))
 
     def background_for_burst(self):
         """The background if it can be subtracted from the last burst."""
@@ -2208,6 +2347,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             },
             "phase_colormap": self.phase_colormap_name,
             "mw_chop": result.get("mw_chop") or chop.off_record(),
+            "modulation": chop.modulation_record(result.get("mw_chop")),
             "reference_loop": result.get("reference_loop"),
             "roi_frames": self._roi_frames_record(result),
         }
@@ -2260,8 +2400,12 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
                             if self.reference_pattern is not None
                             and self.reference_pattern.quarter_period else "."))
             if self.mw_chop is not None:
-                facts.append("The MW chop stops: SG386 RF off, MW switch and laser gate "
-                             "LOW.")
+                if self.mw_chop.fm:
+                    facts.append("The MW FM stops: SG386 RF off and modulation off "
+                                 "(MODL 0), A0 at 0 V, MW switch and laser gate LOW.")
+                else:
+                    facts.append("The MW chop stops: SG386 RF off, MW switch and laser "
+                                 "gate LOW.")
         if self.led_check.isChecked():
             facts.append("The LED test generator is switched off.")
         if self.last_result and not self.last_saved_paths:

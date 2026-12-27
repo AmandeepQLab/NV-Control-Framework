@@ -165,18 +165,56 @@ def compile_loop(period_ns, high_windows, persistent_outputs):
     return dict(sorted(compiled.items()))
 
 
-def loop_state(period_ns, high_windows, info=None):
+# Pulse Streamer 8/2 analog outputs: -1 V to +1 V.
+ANALOG_MIN_V = -1.0
+ANALOG_MAX_V = 1.0
+
+
+def compile_analog_loop(period_ns, analog_windows):
+    """{analog channel: [(duration_ns, volts), ...]} for one loop pass.
+
+    *analog_windows*: {channel: [(start_ns, duration_ns, volts), ...]};
+    the channel is at 0 V outside its windows (the Pulse Streamer's idle
+    analog level). Each channel's durations sum to exactly *period_ns*.
+    Raises ValueError for a level outside +-1 V or a bad window."""
+    period_ns = int(period_ns)
+    compiled = {}
+    for channel, windows in (analog_windows or {}).items():
+        spans = sorted((int(s), int(d), float(v)) for s, d, v in windows)
+        segments = []
+        cursor = 0
+        for start, duration, volts in spans:
+            if not math.isfinite(volts) or not ANALOG_MIN_V <= volts <= ANALOG_MAX_V:
+                raise ValueError(f"Analog channel {channel}: {volts!r} V is outside "
+                                 f"{ANALOG_MIN_V:g} to {ANALOG_MAX_V:g} V")
+            if duration <= 0 or start < cursor or start + duration > period_ns:
+                raise ValueError(
+                    f"Analog channel {channel}: window ({start}, {duration}) ns is empty, "
+                    f"overlapping or outside the {period_ns} ns period")
+            if start > cursor:
+                segments.append((start - cursor, 0.0))
+            segments.append((duration, volts))
+            cursor = start + duration
+        if cursor < period_ns:
+            segments.append((period_ns - cursor, 0.0))
+        compiled[int(channel)] = segments
+    return dict(sorted(compiled.items()))
+
+
+def loop_state(period_ns, high_windows, info=None, analog=None):
     """The description a driver keeps while a loop runs (driver.loop).
 
     "period_ns" / "frequency_hz" describe one loop pass. *info* (kept as
     "info") describes what the pass carries; a quarter-period loop gives
     "reference_period_ns" (P = 1/f_ref; the pass is N x P) and
     "reference_signal_period_ns" (P/4, on the reference channel). Use
-    loop_reference_hz() for f_ref."""
+    loop_reference_hz() for f_ref. *analog* ({analog channel: [(start_ns,
+    duration_ns, volts)]}, 0 V elsewhere) is kept as "analog" ({} if none)."""
     return {"period_ns": int(period_ns),
             "frequency_hz": frequency_hz(period_ns),
             "windows": {ch: list(w) for ch, w in high_windows.items()},
             "channels": frozenset(high_windows),
+            "analog": {ch: list(w) for ch, w in (analog or {}).items()},
             "info": dict(info or {})}
 
 
