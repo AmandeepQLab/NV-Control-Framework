@@ -31,6 +31,9 @@ import tempfile  # noqa: E402
 _TEST_LOG_DIR = pathlib.Path(tempfile.mkdtemp(prefix="nv_control_test_logs_"))
 os.environ["NV_CONTROL_LOG_DIR"] = str(_TEST_LOG_DIR)
 os.environ["NV_CONTROL_CAMERA_DIAGNOSTICS_LOG"] = str(_TEST_LOG_DIR / "camera_diagnostics.log")
+# Lock-in presets and _last.json (framework/lockin_preset.py) likewise: never
+# into config/lockin_presets/ (the real MainWindow passes default_directory()).
+os.environ["NV_CONTROL_LOCKIN_PRESET_DIR"] = str(_TEST_LOG_DIR / "lockin_presets")
 
 # ... and that is checked: an audit hook records every file this test
 # process opens for writing, and every directory it creates, inside the
@@ -172,6 +175,7 @@ ALLOWED_FILES = frozenset(
         "test_lockin_quarter_period.py",
         "test_lockin_reference_ownership.py",
         "test_lockin_fm_mode.py",
+        "test_lockin_presets.py",
         "test_live_frame_saving.py",
         "test_image_display_levels.py",
         "test_pulse_streamer_loop.py",
@@ -198,6 +202,17 @@ def pytest_addoption(parser):
 
 def _restricted(config) -> bool:
     return not config.getoption("--hardware")
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fresh_lockin_preset_dir(tmp_path, monkeypatch):
+    """Each test gets its own lock-in preset folder, so a _last.json written
+    when one test's Lock-in Camera window closed is never restored by the
+    next test's window."""
+    monkeypatch.setenv("NV_CONTROL_LOCKIN_PRESET_DIR", str(tmp_path / "lockin_presets"))
 
 
 def pytest_ignore_collect(collection_path: pathlib.Path, config):

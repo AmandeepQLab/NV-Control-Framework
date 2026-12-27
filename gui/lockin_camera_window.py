@@ -64,6 +64,7 @@ from framework import pulse_streamer_use
 from gui import style
 from gui.close_confirmation import CloseConfirmation, ConfirmCloseMixin
 from gui.lockin_odmr_sweep import SWEEP_IMAGE_KIND, LockInOdmrSweep
+from gui.lockin_presets import LockInPresets
 from gui.widgets import run_button
 from gui.widgets.collapsible_section import (
     CollapsibleSection, load_layout_state, save_layout_state,
@@ -349,7 +350,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
     burst_ended = pyqtSignal()
 
     def __init__(self, hardware, experiment_running=None, parent=None, data_directory=None,
-                 mw_power_dbm=None):
+                 mw_power_dbm=None, preset_directory=None):
         super().__init__(parent)
         self.setWindowTitle("Lock-in Camera")
         self.hardware = hardware or {}
@@ -394,6 +395,9 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self.last_saved_paths = None
         self._phase_colormap, self.phase_colormap_name = cyclic_colormap()
         defaults = getattr(self.camera, "defaults", None) or LockInSettings()
+        # Presets (gui/lockin_presets.py): with *preset_directory* (the app)
+        # the settings are written to _last.json on close and restored here.
+        self.presets = LockInPresets(self, preset_directory)
         self._build(defaults)
         self._apply_led_limits()
         self._loop_timer = QTimer(self)
@@ -401,6 +405,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         self._loop_timer.timeout.connect(self._check_loop)
         self._loop_timer.start()
         self._update_controls()
+        self.presets.restore_last()
         self.resize(1250, 820)
 
     # ------------------------------------------------------------------
@@ -422,6 +427,7 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addWidget(self.presets.row)
         self.burst_button = QPushButton("Test burst")
         self.burst_button.setMinimumHeight(36)
         self.burst_button.clicked.connect(self.start_burst)
@@ -1456,6 +1462,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
         return None
 
     def _update_controls(self, *_):
+        if hasattr(self, "sweep"):
+            self.presets.update_controls()
         blocked = self._blocked_reason()
         running = self.burst_running()
         if running:
@@ -2430,6 +2438,8 @@ class LockInCameraWindow(ConfirmCloseMixin, QMainWindow):
             self._close_after_burst = True
             event.ignore()
             return
+        # The settings for the next opening (_last.json, the app only).
+        self.presets.save_last()
         if self.reference_loop_button.isChecked():
             self.stop_reference()
         pulse_streamer_use.release(self.pulse, OWNER)

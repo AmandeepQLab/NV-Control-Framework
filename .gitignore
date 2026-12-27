@@ -19,3 +19,6 @@ PROJECT_STATUS_REPORT.md
 
 # Session logs (framework/logging_setup.py)
 logs/
+
+# Lock-in Camera window: settings written at each close (gui/lockin_presets.py)
+config/lockin_presets/_last.json

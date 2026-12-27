@@ -39,6 +39,7 @@ from framework.acquisition_state import (
     sensor_roi_to_binned,
 )
 from framework.roi import validate_roi
+from framework import lockin_preset
 from gui.live_view_controller import LiveViewTimerController
 from gui.widgets.count_statistics_panel import CountStatisticsPanel
 from gui.widgets.collapsible_section import CollapsibleSection
@@ -620,6 +621,9 @@ class MainWindow(ConfirmCloseMixin, QMainWindow):
                                         if self._running_experiments else None),
             data_directory=self.frame_directory,
             mw_power_dbm=self._odmr_mw_power_dbm,
+            # Presets and _last.json: config/lockin_presets/ (tests: a temporary
+            # folder through NV_CONTROL_LOCKIN_PRESET_DIR).
+            preset_directory=lockin_preset.default_directory(),
         )
         self.lockin_camera_window = window
         self.experiment_started.connect(window.on_experiment_started)

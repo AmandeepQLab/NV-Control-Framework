@@ -1,0 +1,69 @@
+{
+  "schema": "nvcontrol.lockin_preset",
+  "version": 1,
+  "saved": "2026-12-27T13:08:59",
+  "app_commit": "c0ad282",
+  "name": "FM between two slopes, quarter-period",
+  "notes": "As chop_quarter_period.json, but the MW alternates between f ± 8.061 MHz (A0 ±1.0 V into the SG386's MOD IN): the signal is S(f + dev) − S(f − dev). Sweep 2.845-2.900 GHz, 56 points × 1 sweep.",
+  "reference": {
+    "source": "External",
+    "input": "FI2",
+    "f_ref_hz": 1037.0001659200266,
+    "expected_deviation_percent": 2,
+    "time_shift_us": 0.0
+  },
+  "triggering": {
+    "quarter_period": true,
+    "start_trigger_divider": 8,
+    "start_trigger_offset_us": 60.0,
+    "recording_trigger": "FI3"
+  },
+  "camera": {
+    "n_periods": 50,
+    "blank_periods": 0,
+    "burst_frames": 40,
+    "sensitivity": 1.0,
+    "coupling": "DC",
+    "fetch_timeout_s": 10.0,
+    "settle_s": 2.5,
+    "led": {
+      "enabled": false,
+      "frequency_hz": 1027.0,
+      "amplitude_percent": 10.0,
+      "offset_percent": 20.0
+    }
+  },
+  "mw_modulation": {
+    "mode": "fm",
+    "enabled": true,
+    "phase_deg": 0,
+    "mw_frequency_ghz": 2.871354,
+    "mw_power_dbm": -10.0,
+    "fm_deviation_mhz": 8.061,
+    "fm_amplitude_v": 1.0
+  },
+  "sweep": {
+    "start_ghz": 2.845,
+    "stop_ghz": 2.9,
+    "points": 56,
+    "dense": false,
+    "dense_centre_ghz": 2.871354,
+    "dense_width_mhz": 20.0,
+    "dense_points": 20,
+    "sweeps": 1,
+    "settle_ms": 50,
+    "background_every": 0,
+    "save_data": true
+  },
+  "analysis": {
+    "theta_mode": "manual",
+    "theta_deg": -43.5,
+    "roi_px": [
+      115,
+      256,
+      320,
+      451
+    ],
+    "roi_enabled": true
+  }
+}

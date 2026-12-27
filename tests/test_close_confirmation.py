@@ -59,7 +59,7 @@ def _dispose(widget):
 
 
 # Modal prompts whose closing is their own Cancel answer (not windows).
-_MODAL_PROMPTS = {"InitialFitParametersDialog"}
+_MODAL_PROMPTS = {"InitialFitParametersDialog", "PresetDetailsDialog"}
 
 
 class DialogTests(unittest.TestCase):
